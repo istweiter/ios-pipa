@@ -322,6 +322,50 @@ check_swizzled_view(id<MTLDevice> device, id<MTLComputePipelineState> state)
 	return bad != 0;
 }
 
+static int
+check_fresh_private_texture(id<MTLDevice> device, id<MTLComputePipelineState> state)
+{
+	MTLTextureDescriptor *desc = [MTLTextureDescriptor
+	    texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+	                                width:RENDER_SIDE height:RENDER_SIDE mipmapped:NO];
+	desc.storageMode = MTLStorageModePrivate;
+	desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+	desc.allowGPUOptimizedContents = YES;
+	id<MTLTexture> source = [device newTextureWithDescriptor:desc];
+	desc.storageMode = MTLStorageModeShared;
+	desc.usage = MTLTextureUsageShaderWrite;
+	id<MTLTexture> output = [device newTextureWithDescriptor:desc];
+	id<MTLCommandBuffer> commands = [[device newCommandQueue] commandBuffer];
+	id<MTLComputeCommandEncoder> compute = [commands computeCommandEncoder];
+	if (!state || !source || !output || !compute) {
+		puts("PIPA_FRESH_PRIVATE setup failed");
+		return 1;
+	}
+	[compute setComputePipelineState:state];
+	[compute setTexture:source atIndex:0];
+	[compute setTexture:output atIndex:1];
+	[compute dispatchThreads:MTLSizeMake(RENDER_SIDE, RENDER_SIDE, 1)
+	    threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+	[compute endEncoding];
+	complete_commands(commands);
+	if (commands.status != MTLCommandBufferStatusCompleted) {
+		puts("PIPA_FRESH_PRIVATE compute failed");
+		return 1;
+	}
+
+	uint8_t pixels[RENDER_SIDE * RENDER_SIDE * 4] = {0};
+	[output getBytes:pixels bytesPerRow:RENDER_SIDE * 4
+	     fromRegion:MTLRegionMake2D(0, 0, RENDER_SIDE, RENDER_SIDE) mipmapLevel:0];
+	const uint8_t expected[4] = {255, 255, 255, 0};
+	NSUInteger bad = 0;
+	for (size_t i = 0; i < sizeof(pixels); i += 4)
+		bad += memcmp(pixels + i, expected, sizeof(expected)) != 0;
+	printf("PIPA_FRESH_PRIVATE %s bad=%lu/%u rgba=%02x,%02x,%02x,%02x\n",
+	    bad ? "FAIL" : "PASS", (unsigned long)bad, RENDER_SIDE * RENDER_SIDE,
+	    pixels[0], pixels[1], pixels[2], pixels[3]);
+	return bad != 0;
+}
+
 @protocol PipaCompressedTextureDevice <NSObject>
 - (id<MTLTexture>)newTextureWithBytesNoCopy:(void *)bytes length:(NSUInteger)length
     descriptor:(MTLTextureDescriptor *)descriptor deallocator:(void (^)(void *, NSUInteger))deallocator;
@@ -351,7 +395,7 @@ fill_astc_blocks(uint8_t *bytes, unsigned phase)
 }
 
 static int
-check_compressed_no_copy(id<MTLDevice> device, id<MTLComputePipelineState> state)
+check_compressed_no_copy(id<MTLDevice> device, id<MTLComputePipelineState> state, BOOL foreign)
 {
 	const NSUInteger page = (NSUInteger)getpagesize();
 	const NSUInteger block_bytes = (RENDER_SIDE / 4) * (RENDER_SIDE / 4) * 16;
@@ -373,11 +417,18 @@ check_compressed_no_copy(id<MTLDevice> device, id<MTLComputePipelineState> state
 	desc.storageMode = MTLStorageModeShared;
 	desc.usage = MTLTextureUsageShaderRead;
 	id<PipaCompressedTextureDevice> raw_device = (id<PipaCompressedTextureDevice>)device;
-	id<MTLTexture> source = [raw_device newTextureWithBytesNoCopy:bytes length:length
-	    descriptor:desc deallocator:^(void *address, NSUInteger size) { munmap(address, size); }];
+	void (^deallocator)(void *, NSUInteger) = nil;
+	if (!foreign)
+		deallocator = ^(void *address, NSUInteger size) { munmap(address, size); };
+	id<MTLTexture> source = [raw_device newTextureWithBytesNoCopy:bytes length:foreign ? 0 : length
+	    descriptor:desc deallocator:deallocator];
 	if (!source) {
 		munmap(bytes, length);
-		printf("PIPA_COMPRESSED_NOCOPY ASTC import failed\n");
+		printf("PIPA_COMPRESSED_NOCOPY ASTC import failed foreign=%d\n", foreign);
+		return 1;
+	}
+	if (foreign && munmap(bytes, length) != 0) {
+		puts("PIPA_COMPRESSED_NOCOPY foreign munmap failed");
 		return 1;
 	}
 	desc.pixelFormat = MTLPixelFormatRGBA8Unorm;
@@ -389,7 +440,7 @@ check_compressed_no_copy(id<MTLDevice> device, id<MTLComputePipelineState> state
 	const MTLRegion region = MTLRegionMake2D(0, 0, RENDER_SIDE, RENDER_SIDE);
 	uint8_t result[RENDER_SIDE * RENDER_SIDE * 4];
 	NSUInteger bad_total = 0;
-	for (unsigned phase = 0; phase < 3; ++phase) {
+	for (unsigned phase = 0; phase < (foreign ? 1u : 3u); ++phase) {
 		id<MTLCommandBuffer> commands = [queue commandBuffer];
 		id<MTLComputeCommandEncoder> compute = [commands computeCommandEncoder];
 		if (!output || !compute) {
@@ -402,7 +453,8 @@ check_compressed_no_copy(id<MTLDevice> device, id<MTLComputePipelineState> state
 		[compute dispatchThreads:grid threadsPerThreadgroup:group];
 		[compute endEncoding];
 		/* Supply new blocks after encoding. The current command must read the new phase. */
-		fill_astc_blocks(bytes, phase);
+		if (!foreign)
+			fill_astc_blocks(bytes, phase);
 		complete_commands(commands);
 		if (commands.status != MTLCommandBufferStatusCompleted) {
 			printf("PIPA_COMPRESSED_NOCOPY phase=%u command failed: %s\n",
@@ -419,8 +471,8 @@ check_compressed_no_copy(id<MTLDevice> device, id<MTLComputePipelineState> state
 				bad += memcmp(result + y * row + x * 4, expected, sizeof(expected)) != 0;
 			}
 		}
-		printf("PIPA_COMPRESSED_NOCOPY phase=%u %s bad=%lu/%u rgba=%02x,%02x,%02x,%02x\n",
-		    phase, bad ? "FAIL" : "PASS", (unsigned long)bad, RENDER_SIDE * RENDER_SIDE,
+		printf("PIPA_COMPRESSED_NOCOPY foreign=%d phase=%u %s bad=%lu/%u rgba=%02x,%02x,%02x,%02x\n",
+		    foreign, phase, bad ? "FAIL" : "PASS", (unsigned long)bad, RENDER_SIDE * RENDER_SIDE,
 		    result[0], result[1], result[2], result[3]);
 		bad_total += bad;
 	}
@@ -644,8 +696,14 @@ main(int argc, char **argv)
 			id<MTLComputePipelineState> state = make_invert_pipeline(device);
 			if (check_swizzled_view(device, state) != 0 && result == 0)
 				result = 6;
-			if (check_compressed_no_copy(device, state) != 0 && result == 0)
+			if (check_compressed_no_copy(device, state, NO) != 0 && result == 0)
 				result = 7;
+			if (check_compressed_no_copy(device, state, YES) != 0 && result == 0)
+				result = 9;
+			const char *zero_fresh = getenv("SWEET_M2V_ZERO_FRESH_TEXTURES");
+			if (zero_fresh && strcmp(zero_fresh, "1") == 0 &&
+			    check_fresh_private_texture(device, state) != 0 && result == 0)
+				result = 10;
 			const char *shadow = getenv("SWEET_M2V_SHADOW_PADDED_READS");
 			if (shadow && strcmp(shadow, "1") == 0) {
 				if (check_padded_reads(device, state, "shadow") != 0 && result == 0)

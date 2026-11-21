@@ -153,10 +153,64 @@ static void missing(const char *cls, const char *sel)
 }
 @end
 
+// The boot payload resets this file before launchd starts.
+static const char *const gpuLossState = "/var/local/mtl2-device-lost";
+
+static int openLossState(int mode)
+{
+	int fd = open(gpuLossState, mode | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+	if (fd < 0)
+		return -1;
+	struct stat info;
+	if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size != 1) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+static bool compositorUsesCpu()
+{
+	int fd = openLossState(O_RDONLY);
+	if (fd < 0)
+		return false;
+	char state = 0;
+	const ssize_t count = pread(fd, &state, 1, 0);
+	close(fd);
+	return count == 1 && state == '1';
+}
+
+extern "C" void sweet_metal_compositor_device_lost(void)
+{
+	if (strcmp(getprogname(), "backboardd") != 0)
+		return;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		int fd = openLossState(O_RDWR);
+		if (fd < 0) {
+			sm2_log("GPU device lost; CPU fallback state unavailable");
+			return;
+		}
+		const bool saved = pwrite(fd, "1", 1, 0) == 1 && fsync(fd) == 0;
+		close(fd);
+		if (saved) {
+			sm2_log("GPU device lost; restarting compositor with CPU rendering for this boot");
+			_exit(1);
+		}
+		sm2_log("GPU device lost; failed to persist CPU fallback");
+	});
+}
+
 static bool listed(void)
 {
-	if (!strcmp(getprogname(), "backboardd"))
-		return true;
+	if (!strcmp(getprogname(), "backboardd")) {
+		const bool fallback = compositorUsesCpu();
+		if (fallback)
+			sm2_log("CPU fallback after GPU device loss");
+		return !fallback;
+	}
+	if (!strcmp(getprogname(), "SBRendererService") && compositorUsesCpu())
+		return false;
 	FILE *f = fopen("/var/local/mtl2-clients", "r");
 	if (!f)
 		return false;

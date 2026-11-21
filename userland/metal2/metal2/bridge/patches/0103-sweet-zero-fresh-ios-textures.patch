@@ -1,0 +1,18 @@
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -3456,7 +3456,14 @@
+         }
+         // A `Private` texture of the program's (the runtime's own images are held). Dropping
+         // `image` on failure releases everything above.
+-        let patterned = match private && !held {
++        // Apple Silicon's unwritten compression pattern is not an iOS texture default.
++        // Retain the ordinary clear/copy initialization below for the opt-in iOS path.
++        static ZERO_FRESH_IOS_TEXTURES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        let zero_fresh = cfg!(target_os = "ios")
++            && *ZERO_FRESH_IOS_TEXTURES.get_or_init(|| {
++                std::env::var_os("SWEET_M2V_ZERO_FRESH_TEXTURES").is_some_and(|v| v == "1")
++            });
++        let patterned = match private && !held && !zero_fresh {
+             true => {
+                 let key = image.identity.key;
+                 self.fresh_patterned(&image.plan, layout, descriptor, clear, key)?

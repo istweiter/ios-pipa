@@ -1785,6 +1785,16 @@ pub extern "C" fn nmb_command_buffer_status(command_buffer: *const NmbCommandBuf
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn nmb_command_buffer_device_lost(command_buffer: *const NmbCommandBuffer) -> bool {
+    guard(false, || {
+        Ok(matches!(
+            get(command_buffer)?.0.error(),
+            Some(metal2vulkan_runtime::CommandBufferError::DeviceLost)
+        ))
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn nmb_command_buffer_error(command_buffer: *const NmbCommandBuffer, out: *mut c_char, size: usize) -> usize {
     guard(0, || Ok(get(command_buffer)?.0.error_description().map_or(0, |text| copy_out(&text, out, size))))
 }

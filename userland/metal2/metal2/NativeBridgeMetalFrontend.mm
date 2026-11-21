@@ -152,7 +152,9 @@ static void waitForResource(id resource);
 @property(nonatomic,copy) void (^deallocator)(void *,NSUInteger);
 @property(nonatomic) void *bytes;
 @property(nonatomic) NSUInteger length,rowBytes,blockBytes;
+@property(nonatomic) BOOL external;
 @property(nonatomic,strong) NSData *uploaded;
+@property(nonatomic,strong) NSMutableData *scratch;
 @end
 @implementation SweetMemoryOwner
 - (void)dealloc {if(_deallocator)_deallocator(_bytes,_length);}
@@ -276,6 +278,12 @@ static bool canPoolTextureDesc(const NmbTextureDescriptor &req) {
  if(!prog || (strcmp(prog,"backboardd")!=0 && strcmp(prog,"SpringBoard")!=0))return false;
  if(req.type!=MTLTextureType2D || req.depth!=1 || req.levels!=1 || req.samples!=1 || req.array_length!=1)return false;
  if(req.width<64 || req.height<64)return false;
+ // A recycled private render target already contains the previous texture's pixels.
+ static const bool zeroFresh=[] {
+  const char *value=getenv("SWEET_M2V_ZERO_FRESH_TEXTURES");
+  return value && strcmp(value,"1")==0;
+ }();
+ if(zeroFresh && ((req.options>>4)&0xf)==MTLStorageModePrivate)return false;
  return (req.usage&MTLTextureUsageRenderTarget)!=0 && (req.usage&MTLTextureUsageShaderWrite)==0;
 }
 static NmbTexture *takePooledTexture(const NmbTextureDescriptor &req) {
@@ -326,12 +334,29 @@ static void recycleStandaloneTexture(NmbTexture *handle,const NmbTextureDescript
  SweetMemoryOwner *owner=_compressedBacking;
  if(!owner)return true;
  @synchronized(owner) {
-  if(owner.uploaded && !memcmp(owner.bytes,owner.uploaded.bytes,owner.blockBytes))return true;
-  NSData *updated=[NSData dataWithBytes:owner.bytes length:owner.blockBytes];
-  if(!updated)return false;
+  NSData *updated;
+  if(owner.external) {
+   // A foreign ATX mapping can disappear. Take a bounded copy rather than dereferencing it.
+   if(!owner.scratch)owner.scratch=[NSMutableData dataWithLength:owner.blockBytes];
+   if(!owner.scratch)return false;
+   vm_size_t copied=0;
+   const kern_return_t status=vm_read_overwrite(mach_task_self(),(vm_address_t)owner.bytes,
+     owner.blockBytes,(vm_address_t)owner.scratch.mutableBytes,&copied);
+   if(status!=KERN_SUCCESS || copied!=owner.blockBytes) {
+    // Once uploaded the texture owns its last valid data, even after the file is unmapped.
+    return owner.uploaded!=nil;
+   }
+   updated=owner.scratch;
+   if(owner.uploaded && [updated isEqualToData:owner.uploaded])return true;
+  } else {
+   if(owner.uploaded && !memcmp(owner.bytes,owner.uploaded.bytes,owner.blockBytes))return true;
+   updated=[NSData dataWithBytes:owner.bytes length:owner.blockBytes];
+   if(!updated)return false;
+  }
   const uint64_t region[6]={0,0,0,_descriptor.width,_descriptor.height,1};
   if(!nmb_texture_replace(_handle,region,0,0,updated.bytes,owner.rowBytes,owner.blockBytes,owner.blockBytes))return false;
   if(owner.uploaded)gCompressedTextureRefreshes++;
+  if(owner.external)owner.scratch=(NSMutableData *)owner.uploaded;
   owner.uploaded=updated;
   return true;
  }
@@ -1657,8 +1682,10 @@ static void scheduled(void *context);
 }
 // Invalidate pages written by the GPU before releasing display readers or invoking completed handlers.
 - (void)finish {
- if(!self.failedLocally)flushImportedPages(_writtenImports);
+ const bool lost=nmb_command_buffer_device_lost(_handle);
+ if(!self.failedLocally && !lost)flushImportedPages(_writtenImports);
  endPipaSurfaceWrites(pipaWritePorts);
+ if(lost)sweet_metal_compositor_device_lost();
  // Actual GPU completion (or a local refusal that never submitted) is the
  // release point. A retained completed command must not pin every old frame.
  [_imports removeAllObjects];[_writtenImports removeAllObjects];[_resourceOwners removeAllObjects];_compressedTextures=nil;
@@ -2182,7 +2209,15 @@ static bool sweetBlock(MTLPixelFormat f, uint32_t *bw, uint32_t *bh, uint32_t *b
 - (NSUInteger)size {const uint64_t page=(uint64_t)getpagesize();return (NSUInteger)((_row*_height+page-1)&~(page-1));}
 - (NSUInteger)alignment {return (NSUInteger)getpagesize();}
 - (MTLSize)copyGranularity {return MTLSizeMake(_bw,_bh,1);}
-- (SweetWatermark)watermark {SweetWatermark none={{0,0}};return none;}
+- (SweetWatermark)watermark {
+ // Keep this packed block layout distinct from cached layouts produced by other drivers.
+ SweetWatermark value={{0,0}};
+ if(_bw>1 || _bh>1) {
+  value.w[0]=UINT64_C(0x50495041424c4f43); // PIPABLOC
+  value.w[1]=1;
+ }
+ return value;
+}
 - (void)initializeTextureMemory:(void *)memory {(void)memory;}
 - (void)finalizeTextureMemory:(void *)memory {(void)memory;}
 - (void)copyFromLinearBytes:(const void *)src linearOffset:(NSUInteger)offset linearBytesPerRow:(NSUInteger)srcRow linearBytesPerImage:(NSUInteger)image
@@ -2307,14 +2342,21 @@ static uint64_t askAnswer(SEL cmd,NSUInteger arg);
  if(!d || !d.width || !d.height)return nil;
  if(bytes && !length && !((uintptr_t)bytes&(page-1)) && !deallocator && d.textureType==MTLTextureType2D && d.mipmapLevelCount<=1 && d.arrayLength<=1 && d.sampleCount<=1) {
   uint32_t bw=0,bh=0,bb=0;
-  const uint64_t rowNeed=sweetBlock(d.pixelFormat,&bw,&bh,&bb)?((d.width+bw-1)/bw*bb):nmb_device_linear_bytes_per_row(gDevice,d.pixelFormat,d.width);
-  const uint64_t rowsNeed=bw?((d.height+bh-1)/bh):d.height;
-  const uint64_t want=rowNeed*rowsNeed?((rowNeed*rowsNeed+page-1)&~(page-1)):0;
+  const bool compressed=sweetBlock(d.pixelFormat,&bw,&bh,&bb);
+  uint64_t rowNeed=nmb_device_linear_bytes_per_row(gDevice,d.pixelFormat,d.width);
+  if(compressed && __builtin_mul_overflow(1+(d.width-1)/bw,bb,&rowNeed))return nil;
+  const uint64_t rowsNeed=compressed?1+(d.height-1)/bh:d.height;
+  uint64_t footprint=0,padded=0;
+  if(__builtin_mul_overflow(rowNeed,rowsNeed,&footprint) ||
+     __builtin_add_overflow(footprint,page-1,&padded))return nil;
+  const uint64_t want=padded&~(page-1);
   vm_address_t raddr=(vm_address_t)(uintptr_t)bytes;vm_size_t rsize=0;
   vm_region_basic_info_data_64_t rinfo={};mach_msg_type_number_t rcnt=VM_REGION_BASIC_INFO_COUNT_64;mach_port_t robj=MACH_PORT_NULL;
   if(want && vm_region_64(mach_task_self(),&raddr,&rsize,VM_REGION_BASIC_INFO_64,(vm_region_info_t)&rinfo,&rcnt,&robj)==KERN_SUCCESS) {
    if(robj!=MACH_PORT_NULL)mach_port_deallocate(mach_task_self(),robj);
-   if(raddr<=(uintptr_t)bytes && (rinfo.protection&VM_PROT_READ) && ((uintptr_t)raddr+rsize)>=(uintptr_t)bytes+want)
+   const uintptr_t address=(uintptr_t)bytes;
+   if(address>=raddr && address-raddr<=rsize && want<=rsize-(address-raddr) &&
+      (rinfo.protection&VM_PROT_READ))
     length=(NSUInteger)want;
   }
  }
@@ -2336,6 +2378,7 @@ static uint64_t askAnswer(SEL cmd,NSUInteger arg);
   if(!texture)return nil;
   SweetMemoryOwner *owner=[SweetMemoryOwner new];
   owner.bytes=bytes;owner.length=length;owner.rowBytes=blocks*bb;owner.blockBytes=owner.rowBytes*rows;
+  owner.external=deallocator==nil;
   texture.compressedBacking=owner;
   if(![texture refreshCompressedBacking]) {
    NBLOG(@"native-metal: newTextureWithBytesNoCopy compressed upload: %@",lastError());
