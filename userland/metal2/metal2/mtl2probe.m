@@ -8,6 +8,9 @@
 #import <Metal/Metal.h>
 
 #include <fcntl.h>
+#ifdef PIPA_MTL2PROBE_AIR
+#include <dlfcn.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <signal.h>
@@ -45,14 +48,14 @@ complete_commands(id<MTLCommandBuffer> commands)
 
 /* Exercise the actual Metal frontend and verify pixels returned by the GPU. */
 static int
-render_clear_readback(id<MTLDevice> device)
+render_clear_readback(id<MTLDevice> device, BOOL deferred_store)
 {
 	const NSUInteger row_bytes = RENDER_SIDE * 4;
 	const NSUInteger byte_count = row_bytes * RENDER_SIDE;
 	NSUInteger bad_pixels = 0;
 	NSUInteger first_bad = NSNotFound;
 
-	printf("PIPA_MTL2PROBE_RENDER_BEGIN side=%d format=BGRA8 blue-clear\n", RENDER_SIDE);
+	printf("PIPA_MTL2PROBE_RENDER_BEGIN side=%d format=BGRA8 blue-clear deferred_store=%d\n", RENDER_SIDE, deferred_store);
 	fflush(stdout);
 
 	id<MTLCommandQueue> queue = [device newCommandQueue];
@@ -80,12 +83,17 @@ render_clear_readback(id<MTLDevice> device)
 	MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
 	pass.colorAttachments[0].texture = target;
 	pass.colorAttachments[0].loadAction = MTLLoadActionClear;
-	pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+	pass.colorAttachments[0].storeAction = deferred_store ? MTLStoreActionUnknown : MTLStoreActionStore;
 	pass.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 1.0, 1.0);
 	id<MTLRenderCommandEncoder> render = [commands renderCommandEncoderWithDescriptor:pass];
 	if (!render) {
 		printf("PIPA_MTL2PROBE_RENDER_SETUP_FAILED renderEncoder=nil\n");
 		return 1;
+	}
+	if (deferred_store) {
+		[render memoryBarrierWithScope:MTLBarrierScopeBuffers
+		    afterStages:MTLRenderStageVertex beforeStages:MTLRenderStageFragment];
+		[render setColorStoreAction:MTLStoreActionStore atIndex:0];
 	}
 	[render endEncoding];
 
@@ -129,7 +137,7 @@ render_clear_readback(id<MTLDevice> device)
 		    pixel[0], pixel[1], pixel[2], pixel[3]);
 		return 1;
 	}
-	printf("PIPA_MTL2PROBE_RENDER_PASS pixels=%u first=00,00,ff,ff\n", RENDER_SIDE * RENDER_SIDE);
+	printf("PIPA_MTL2PROBE_RENDER_PASS pixels=%u first=ff,00,00,ff deferred_store=%d\n", RENDER_SIDE * RENDER_SIDE, deferred_store);
 	return 0;
 }
 
@@ -227,6 +235,85 @@ check_no_copy(id<MTLDevice> device)
 	return bad_bytes || bad_pixels;
 }
 
+#ifdef PIPA_MTL2PROBE_AIR
+/* Sample a nonidentity view and verify the actual GPU output. */
+static int
+check_swizzled_view(id<MTLDevice> device)
+{
+	void *bundle = dlopen("/System/Library/Extensions/SweetMetal2.bundle/HotMetal2", RTLD_LAZY | RTLD_LOCAL);
+	id<MTLLibrary> (*library_with_air)(const void *, size_t) = bundle ?
+	    dlsym(bundle, "native_bridge_metal_library_with_air") : NULL;
+	id<MTLLibrary> library = library_with_air ?
+	    library_with_air(pipa_mtl2probe_air, sizeof(pipa_mtl2probe_air)) : nil;
+	if (bundle)
+		dlclose(bundle);
+	id<MTLFunction> function = [library newFunctionWithName:@"invert_texels"];
+	NSError *error = nil;
+	id<MTLComputePipelineState> state = function ?
+	    [device newComputePipelineStateWithFunction:function error:&error] : nil;
+	if (!state) {
+		printf("PIPA_MTL2PROBE_SWIZZLE shader setup failed: %s\n", error.description.UTF8String ?: "fixture missing");
+		return 1;
+	}
+	const NSUInteger row = RENDER_SIDE * 4;
+	uint8_t pixels[RENDER_SIDE * RENDER_SIDE * 4];
+	MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+	    width:RENDER_SIDE height:RENDER_SIDE mipmapped:NO];
+	desc.storageMode = MTLStorageModeShared;
+	desc.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+	id<MTLTexture> input = [device newTextureWithDescriptor:desc];
+	desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+	id<MTLTexture> intermediate = [device newTextureWithDescriptor:desc];
+	id<MTLTexture> output = [device newTextureWithDescriptor:desc];
+	const MTLTextureSwizzleChannels channels = MTLTextureSwizzleChannelsMake(
+	    MTLTextureSwizzleBlue, MTLTextureSwizzleOne, MTLTextureSwizzleRed, MTLTextureSwizzleGreen);
+	id<MTLTexture> view = [input newTextureViewWithPixelFormat:input.pixelFormat textureType:MTLTextureType2D
+	    levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1) swizzle:channels];
+	const MTLTextureSwizzleChannels actual = view.swizzle;
+	id<MTLCommandQueue> queue = [device newCommandQueue];
+	id<MTLCommandBuffer> commands = [queue commandBuffer];
+	id<MTLComputeCommandEncoder> compute = [commands computeCommandEncoder];
+	if (!view || !intermediate || !output || !compute || memcmp(&actual, &channels, sizeof channels) != 0) {
+		printf("PIPA_MTL2PROBE_SWIZZLE texture/view setup failed\n");
+		return 1;
+	}
+	const MTLRegion region = MTLRegionMake2D(0, 0, RENDER_SIDE, RENDER_SIDE);
+	for (size_t i = 0; i < sizeof(pixels); i += 4) {
+		pixels[i] = 0x20;
+		pixels[i + 1] = 0x40;
+		pixels[i + 2] = 0x80;
+		pixels[i + 3] = 0xff;
+	}
+	[input replaceRegion:region mipmapLevel:0 withBytes:pixels bytesPerRow:row];
+	[compute setComputePipelineState:state];
+	[compute setTexture:view atIndex:0];
+	[compute setTexture:intermediate atIndex:1];
+	const MTLSize grid = MTLSizeMake(RENDER_SIDE, RENDER_SIDE, 1);
+	const MTLSize group = MTLSizeMake(8, 8, 1);
+	[compute dispatchThreads:grid threadsPerThreadgroup:group];
+	const id<MTLResource> resources[] = {intermediate};
+	[compute memoryBarrierWithResources:resources count:1];
+	[compute setTexture:intermediate atIndex:0];
+	[compute setTexture:output atIndex:1];
+	[compute dispatchThreads:grid threadsPerThreadgroup:group];
+	[compute endEncoding];
+	complete_commands(commands);
+	if (commands.status != MTLCommandBufferStatusCompleted) {
+		printf("PIPA_MTL2PROBE_SWIZZLE compute failed: %s\n", commands.error.description.UTF8String ?: "none");
+		return 1;
+	}
+	memset(pixels, 0, sizeof(pixels));
+	[output getBytes:pixels bytesPerRow:row fromRegion:region mipmapLevel:0];
+	const uint8_t expected[4] = {0x80, 0xff, 0x20, 0x40};
+	NSUInteger bad = 0;
+	for (size_t i = 0; i < sizeof(pixels); i += 4)
+		bad += memcmp(pixels + i, expected, sizeof(expected)) != 0;
+	printf("PIPA_MTL2PROBE_SWIZZLE %s bad=%lu/%u rgba=%02x,%02x,%02x,%02x\n", bad ? "FAIL" : "PASS",
+	    (unsigned long)bad, RENDER_SIDE * RENDER_SIDE, pixels[0], pixels[1], pixels[2], pixels[3]);
+	return bad != 0;
+}
+#endif
+
 static void
 dump_file(const char *path)
 {
@@ -274,10 +361,16 @@ main(int argc, char **argv)
 		}
 		fflush(stdout);
 		if (device != nil) {
-			if (render_clear_readback(device) != 0)
+			if (render_clear_readback(device, NO) != 0)
 				result = 3;
 			if (check_no_copy(device) != 0 && result == 0)
 				result = 4;
+			if (render_clear_readback(device, YES) != 0 && result == 0)
+				result = 5;
+#ifdef PIPA_MTL2PROBE_AIR
+			if (check_swizzled_view(device) != 0 && result == 0)
+				result = 6;
+#endif
 		}
 		fflush(stdout);
 

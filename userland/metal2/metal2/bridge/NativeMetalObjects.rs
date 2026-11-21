@@ -9,9 +9,9 @@ use metal2vulkan::device::PaddedReadsPolicy;
 use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
 use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues};
 use metal2vulkan::metal::{
-    BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, CullMode, DataType, FunctionOptions, IndexType, PixelFormat,
+    BarrierScope, BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, CullMode, DataType, FunctionOptions, IndexType, PixelFormat,
     PrimitiveTopologyClass, PrimitiveType, RenderStages, SamplerAddressMode, SamplerBorderColor, SamplerMinMagFilter, SamplerMipFilter,
-    StencilOperation, TextureType, TextureUsage, TriangleFillMode, VertexFormat, VertexStepFunction, Winding,
+    StencilOperation, TextureSwizzle, TextureSwizzleChannels, TextureType, TextureUsage, TriangleFillMode, VertexFormat, VertexStepFunction, Winding,
 };
 use metal2vulkan::pipeline::{
     ColorAttachmentDescriptor, ComputePipelineDescriptor, LinkedFunction, LinkedFunctions, RenderPipelineDescriptor, StageSource,
@@ -23,7 +23,7 @@ use metal2vulkan_runtime::{
     DebugMessage, DepthStencilState, Device, DeviceOptions, MessageSeverity, MessageSink, Event, EventRef, Fence, Function, Heap,
     HeapDescriptor, HeapType, HostMemory, IoSurfacePlane, IoSurfaceYCbCr, Library, LoadAction, MetalLevel, Origin, PipelineOption,
     PipelineOptions, PurgeableState, PrivateCount, PrivateFlag, PrivateProperties, MAX_COLOR_ATTACHMENTS, Region, RenderCommandEncoder,
-    RenderPassDescriptor, RenderPipelineState, ResourceOptions, SamplerState, ScissorRect, SharedEvent, SharedEventListener, Size,
+    RenderPassDescriptor, RenderPipelineState, ResourceOptions, ResourceRef, SamplerState, ScissorRect, SharedEvent, SharedEventListener, Size,
     StoreAction, SurfaceYCbCrMatrix, Texture, TextureDescriptor, Viewport, VisibilityResultMode,
 };
 use std::cell::RefCell;
@@ -846,6 +846,40 @@ pub extern "C" fn nmb_texture_new_linear(buffer: *mut NmbBuffer, descriptor: *co
     })
 }
 
+fn texture_view_ranges(levels: *const u64, slices: *const u64) -> Result<(std::ops::Range<u64>, std::ops::Range<u64>), String> {
+    if levels.is_null() || slices.is_null() {
+        return Err("null levels or slices".into());
+    }
+    // SAFETY: the C declarations provide two words for each range.
+    let (l, s) = unsafe { (std::slice::from_raw_parts(levels, 2), std::slice::from_raw_parts(slices, 2)) };
+    Ok((l[0]..l[0].checked_add(l[1]).ok_or("levels overflow")?,
+        s[0]..s[0].checked_add(s[1]).ok_or("slices overflow")?))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_texture_new_swizzled_view(
+    texture: *mut NmbTexture, format: u64, kind: u64, levels: *const u64, slices: *const u64, swizzle: u32,
+) -> *mut NmbTexture {
+    guard(std::ptr::null_mut(), || {
+        let (levels, slices) = texture_view_ranges(levels, slices)?;
+        let [red, green, blue, alpha] = swizzle.to_le_bytes();
+        let channel = |value| raw::<TextureSwizzle>(value as u64, "swizzle channel");
+        let swizzle = TextureSwizzleChannels::new(channel(red)?, channel(green)?, channel(blue)?, channel(alpha)?);
+        let view = get(texture)?.0.new_texture_view_with_swizzle(
+            raw::<PixelFormat>(format, "pixel format")?, raw::<TextureType>(kind, "texture type")?, levels, slices, swizzle,
+        ).map_err(e("swizzled texture view"))?;
+        Ok(boxed(NmbTexture(view)))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_texture_swizzle(texture: *const NmbTexture) -> u32 {
+    guard(0, || {
+        let c = get(texture)?.0.swizzle();
+        Ok(u32::from_le_bytes([c.red.as_raw() as u8, c.green.as_raw() as u8, c.blue.as_raw() as u8, c.alpha.as_raw() as u8]))
+    })
+}
+
 /// A view of `texture`: of the whole texture as `format` where `whole`, else of `levels` and `slices` (start, count) as `format` and `kind`.
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_texture_new_view(texture: *mut NmbTexture, format: u64, kind: u64, levels: *const u64, slices: *const u64, whole: bool)
@@ -856,12 +890,7 @@ pub extern "C" fn nmb_texture_new_view(texture: *mut NmbTexture, format: u64, ki
         let view = if whole {
             t.new_texture_view(format)
         } else {
-            if levels.is_null() || slices.is_null() {
-                return Err("null levels or slices".into());
-            }
-            // SAFETY: the header's two words each.
-            let (l, s) = unsafe { (std::slice::from_raw_parts(levels, 2), std::slice::from_raw_parts(slices, 2)) };
-            let ranges = (l[0]..l[0].checked_add(l[1]).ok_or("levels overflow")?, s[0]..s[0].checked_add(s[1]).ok_or("slices overflow")?);
+            let ranges = texture_view_ranges(levels, slices)?;
             t.new_texture_view_with_levels_slices(format, raw::<TextureType>(kind, "texture type")?, ranges.0, ranges.1)
         };
         Ok(boxed(NmbTexture(view.map_err(e("texture view"))?)))
@@ -2105,6 +2134,84 @@ pub extern "C" fn nmb_encoder_set_sampler(encoder: *mut NmbEncoder, stage: u32, 
             _ => return Err(bad_stage(stage)),
         }
         .map_err(e("set sampler"))?;
+        Ok(true)
+    })
+}
+
+#[repr(C)]
+pub struct NmbBarrierResource {
+    buffer: *mut NmbBuffer,
+    texture: *mut NmbTexture,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_encoder_barrier_scope(encoder: *mut NmbEncoder, scope: u64, after: u64, before: u64) -> bool {
+    guard(false, || {
+        let scope = raw::<BarrierScope>(scope, "barrier scope")?;
+        match get_mut(encoder)? {
+            NmbEncoder::Compute(c) => c.memory_barrier_with_scope(scope),
+            NmbEncoder::Render(r) => r.memory_barrier_with_scope(
+                scope, raw::<RenderStages>(after, "after stages")?, raw::<RenderStages>(before, "before stages")?,
+            ),
+            NmbEncoder::Blit(_) => return Err("barrier on blit encoder".into()),
+        }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_encoder_barrier_resources(
+    encoder: *mut NmbEncoder, resources: *const NmbBarrierResource, count: usize, after: u64, before: u64,
+) -> bool {
+    guard(false, || {
+        if count == 0 {
+            return Ok(true);
+        }
+        if resources.is_null() || count > isize::MAX as usize / size_of::<NmbBarrierResource>() {
+            return Err("invalid barrier resource array".into());
+        }
+        let resources = unsafe { std::slice::from_raw_parts(resources, count) };
+        let resources = resources.iter().map(|r| {
+            if r.texture.is_null() {
+                Ok(ResourceRef::Buffer(&get(r.buffer)?.0))
+            } else {
+                Ok(ResourceRef::Texture(&get(r.texture)?.0))
+            }
+        }).collect::<Result<Vec<_>, String>>()?;
+        match get_mut(encoder)? {
+            NmbEncoder::Compute(c) => c.memory_barrier_with_resources(&resources),
+            NmbEncoder::Render(r) => r.memory_barrier_with_resources(
+                &resources, raw::<RenderStages>(after, "after stages")?, raw::<RenderStages>(before, "before stages")?,
+            ),
+            NmbEncoder::Blit(_) => return Err("barrier on blit encoder".into()),
+        }.map_err(e("resource barrier"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_set_color_store(encoder: *mut NmbEncoder, action: u64, index: u32) -> bool {
+    guard(false, || {
+        render(encoder)?.set_color_store_action(StoreAction::from_raw(action).map_err(e("store action"))?, index)
+            .map_err(e("color store action"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_set_depth_store(encoder: *mut NmbEncoder, action: u64) -> bool {
+    guard(false, || {
+        render(encoder)?.set_depth_store_action(StoreAction::from_raw(action).map_err(e("store action"))?)
+            .map_err(e("depth store action"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_set_stencil_store(encoder: *mut NmbEncoder, action: u64) -> bool {
+    guard(false, || {
+        render(encoder)?.set_stencil_store_action(StoreAction::from_raw(action).map_err(e("store action"))?)
+            .map_err(e("stencil store action"))?;
         Ok(true)
     })
 }

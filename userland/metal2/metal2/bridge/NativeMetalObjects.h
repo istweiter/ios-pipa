@@ -99,6 +99,8 @@ NmbTexture *nmb_texture_new_iosurface(NmbBuffer *, const struct NmbTextureDescri
 NmbTexture *nmb_texture_new_linear(NmbBuffer *, const struct NmbTextureDescriptor *, uint64_t offset, uint64_t bytes_per_row, uint64_t bytes_per_image);
 /* whole: a view of every level and slice as format; else levels and slices are {start, count} and kind the view's texture type. */
 NmbTexture *nmb_texture_new_view(NmbTexture *, uint64_t format, uint64_t kind, const uint64_t levels[2], const uint64_t slices[2], bool whole);
+NmbTexture *nmb_texture_new_swizzled_view(NmbTexture *, uint64_t format, uint64_t kind, const uint64_t levels[2], const uint64_t slices[2], uint32_t swizzle);
+uint32_t nmb_texture_swizzle(const NmbTexture *);
 /* setPurgeableState: with Metal's raw state; the answer's raw state, 0 where it fails. */
 uint64_t nmb_texture_set_purgeable_state(const NmbTexture *, uint64_t state);
 uint64_t nmb_buffer_set_purgeable_state(const NmbBuffer *, uint64_t state);
@@ -258,6 +260,12 @@ bool nmb_encoder_end(NmbEncoder *);
 void nmb_encoder_discard(NmbEncoder *);
 
 /* stage: 0 compute, 1 vertex, 2 fragment */
+struct NmbBarrierResource {
+    NmbBuffer *buffer;
+    NmbTexture *texture;
+};
+bool nmb_encoder_barrier_scope(NmbEncoder *, uint64_t scope, uint64_t after, uint64_t before);
+bool nmb_encoder_barrier_resources(NmbEncoder *, const struct NmbBarrierResource *, size_t count, uint64_t after, uint64_t before);
 bool nmb_encoder_set_buffer(NmbEncoder *, uint32_t stage, NmbBuffer *, uint64_t offset, uint32_t index);
 bool nmb_encoder_set_buffer_offset(NmbEncoder *, uint32_t stage, uint64_t offset, uint32_t index);
 bool nmb_encoder_set_bytes(NmbEncoder *, uint32_t stage, const void *bytes, size_t length, uint32_t index);
@@ -269,6 +277,9 @@ bool nmb_compute_set_threadgroup_memory(NmbEncoder *, uint32_t length, uint32_t 
 bool nmb_compute_dispatch(NmbEncoder *, const uint64_t size[3], const uint64_t per_group[3], bool threads);
 
 bool nmb_render_set_pipeline(NmbEncoder *, NmbRenderPipeline *);
+bool nmb_render_set_color_store(NmbEncoder *, uint64_t action, uint32_t index);
+bool nmb_render_set_depth_store(NmbEncoder *, uint64_t action);
+bool nmb_render_set_stencil_store(NmbEncoder *, uint64_t action);
 bool nmb_render_set_depth_stencil(NmbEncoder *, NmbDepthStencil *);
 bool nmb_render_set_viewport(NmbEncoder *, const double viewport[6]);
 bool nmb_render_set_scissor(NmbEncoder *, const uint64_t rect[4]);

@@ -53,6 +53,8 @@ static std::atomic<uint64_t> gResourceChecks,gResourceSkipped;
 static Timed gTimeSurfaceFlush;
 static std::atomic<uint64_t> gSurfaceFlushBytes,gSurfaceFlushDuplicates;
 static std::atomic<uint64_t> gWrappedCacheRanges;
+static std::atomic<uint64_t> gRenderBarriers,gComputeBarriers,gLateStores,gDynamicStores;
+static std::atomic<uint64_t> gSwizzledViews,gRawTextureImports,gCompressedTextureCopies;
 struct EncodedWork {uint32_t passes,draws,dispatches,blits;uint64_t pixels;};
 struct CommitRecord {uint64_t committedUs=0,callbackUs=0,ageUs=0;int64_t scheduledUs=-1;uint32_t index=0;EncodedWork work={};};
 static CommitRecord gCommitRing[32];
@@ -230,11 +232,15 @@ static MTLResourceID sweetResourceID(const void *p) {
  static_assert(sizeof(r)==sizeof(v),"MTLResourceID size");
  memcpy(&r,&v,sizeof(r));return r;
 }
+static uint32_t swizzleWord(MTLTextureSwizzleChannels c) {
+ return (uint32_t)c.red | ((uint32_t)c.green<<8) | ((uint32_t)c.blue<<16) | ((uint32_t)c.alpha<<24);
+}
 @protocol NBTextureViewDesc <NSObject>
 - (MTLPixelFormat)pixelFormat;
 - (MTLTextureType)textureType;
 - (NSRange)levelRange;
 - (NSRange)sliceRange;
+- (MTLTextureSwizzleChannels)swizzle;
 @end
 struct PooledTexture {
  NmbTexture *handle;
@@ -332,8 +338,12 @@ static void recycleStandaloneTexture(NmbTexture *handle,const NmbTextureDescript
 - (BOOL)isMemoryless {return self.storageMode==MTLStorageModeMemoryless;}
 - (MTLTextureCompressionType)compressionType {return MTLTextureCompressionTypeLossless;}
 - (NSUInteger)compressionFootprint {return 0;}
-- (MTLTextureSwizzleChannels)swizzle {return MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed,MTLTextureSwizzleGreen,MTLTextureSwizzleBlue,MTLTextureSwizzleAlpha);}
-- (uint32_t)swizzleKey {return 0;}
+- (MTLTextureSwizzleChannels)swizzle {
+ const uint32_t c=nmb_texture_swizzle(_handle);
+ return MTLTextureSwizzleChannelsMake((MTLTextureSwizzle)(c&255),(MTLTextureSwizzle)((c>>8)&255),
+                                      (MTLTextureSwizzle)((c>>16)&255),(MTLTextureSwizzle)(c>>24));
+}
+- (uint32_t)swizzleKey {return swizzleWord(self.swizzle)^swizzleWord(MTLTextureSwizzleChannelsDefault);}
 - (IOSurfaceRef)iosurface {return _surface;}
 - (NSUInteger)iosurfacePlane {return _surfacePlane;}
 - (id<MTLBuffer>)buffer {return _surface?nil:(id<MTLBuffer>)_buffer;}
@@ -388,8 +398,12 @@ NB_RESOURCE_SPI
  return v;
 }
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type levels:(NSRange)levels slices:(NSRange)slices swizzle:(MTLTextureSwizzleChannels)swizzle {
- (void)swizzle;
- return [self newTextureViewWithPixelFormat:format textureType:type levels:levels slices:slices];
+ const uint32_t channels=swizzleWord(swizzle);
+ if(channels!=swizzleWord(MTLTextureSwizzleChannelsDefault))gSwizzledViews++;
+ const uint64_t l[2]={levels.location,levels.length},s[2]={slices.location,slices.length};
+ id<MTLTexture> v=[self view:nmb_texture_new_swizzled_view(_handle,format,type,l,s,channels)];
+ if(v){((NBTexture *)v).parentRelativeLevel=levels.location;((NBTexture *)v).parentRelativeSlice=slices.location;}
+ return v;
 }
 - (id<MTLTexture>)newTextureViewWithDescriptor:(id)d {
  if(!d)return nil;
@@ -403,6 +417,8 @@ NB_RESOURCE_SPI
   const NSUInteger mult=([self textureType]==MTLTextureTypeCube || [self textureType]==MTLTextureTypeCubeArray)?6:1;
   slices=NSMakeRange(0,MAX((NSUInteger)1,self.arrayLength*mult));
  }
+ if([d respondsToSelector:@selector(swizzle)])
+  return [self newTextureViewWithPixelFormat:format textureType:type levels:levels slices:slices swizzle:[desc swizzle]];
  return [self newTextureViewWithPixelFormat:format textureType:type levels:levels slices:slices];
 }
 - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image {
@@ -976,6 +992,20 @@ static void waitForResource(id resource) {
  gTimeResourceWait.add(began);
 }
 @implementation NBEncoder
+- (void)barrierResources:(const id<MTLResource> __unsafe_unretained [])resources count:(NSUInteger)count
+              afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
+ if(_refused || !count)return;
+ if(!resources){[_commandBuffer refuse:@"missing barrier resource array"];return;}
+ std::vector<NmbBarrierResource> handles;
+ handles.reserve(count);
+ for(NSUInteger i=0;i<count;i++) {
+  id resource=resources[i];
+  if([resource isKindOfClass:[NBTexture class]])handles.push_back({nullptr,[(NBTexture *)resource handle]});
+  else if([resource isKindOfClass:[NBBuffer class]])handles.push_back({[(NBBuffer *)resource handle],nullptr});
+  else{[_commandBuffer refuse:@"foreign barrier resource"];return;}
+ }
+ [self check:nmb_encoder_barrier_resources(_handle,handles.data(),handles.size(),after,before) what:"memoryBarrierWithResources"];
+}
 - (void)dealloc {if(_handle)nmb_encoder_discard(_handle);}
 - (bool)check:(bool)ok what:(const char *)what {
  if(_refused)return false;
@@ -1089,14 +1119,24 @@ static void waitForResource(id resource) {
 - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)c {
  for(NSUInteger i=0;i<c && h;i++)if(h[i])[self.commandBuffer.resourceOwners addObject:h[i]];
 }
-- (void)memoryBarrierWithScope:(MTLBarrierScope)s {(void)s;}
-- (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)c {(void)r;(void)c;}
+- (void)memoryBarrierWithScope:(MTLBarrierScope)s {
+ if(self.refused || !s)return;
+ gComputeBarriers++;
+ [self check:nmb_encoder_barrier_scope(self.handle,s,0,0) what:"memoryBarrierWithScope"];
+}
+- (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)c {
+ if(self.refused || !c)return;
+ gComputeBarriers++;
+ [self barrierResources:r count:c afterStages:0 beforeStages:0];
+}
 - (void)setStageInRegion:(MTLRegion)r {(void)r;}
 - (void)setImageblockWidth:(NSUInteger)w height:(NSUInteger)h {(void)w;(void)h;}
 @end
 
 @interface NBRenderEncoder : NBEncoder
+@property(nonatomic) uint16_t deferredStores;
 @end
+enum : uint16_t { DeferredDepthStore=1u<<8, DeferredStencilStore=1u<<9 };
 @implementation NBRenderEncoder
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
  if(self.refused)return;
@@ -1163,9 +1203,23 @@ static void waitForResource(id resource) {
 }
 - (void)setScissorRects:(const MTLScissorRect *)r count:(NSUInteger)c {if(r && c)[self setScissorRect:r[0]];}
 - (void)setDepthClipMode:(MTLDepthClipMode)mode {(void)mode;}
-- (void)setColorStoreAction:(MTLStoreAction)sa atIndex:(NSUInteger)i {(void)sa;(void)i;}
-- (void)setDepthStoreAction:(MTLStoreAction)sa {(void)sa;}
-- (void)setStencilStoreAction:(MTLStoreAction)sa {(void)sa;}
+- (void)setColorStoreAction:(MTLStoreAction)sa atIndex:(NSUInteger)i {
+ if(self.refused)return;
+ if(i>=8){[self.commandBuffer refuse:@"invalid store attachment index"];return;}
+ if(!(self.deferredStores&(1u<<i)))return;
+ gDynamicStores++;
+ [self check:nmb_render_set_color_store(self.handle,sa,(uint32_t)i) what:"setColorStoreAction"];
+}
+- (void)setDepthStoreAction:(MTLStoreAction)sa {
+ if(self.refused || !(self.deferredStores&DeferredDepthStore))return;
+ gDynamicStores++;
+ [self check:nmb_render_set_depth_store(self.handle,sa) what:"setDepthStoreAction"];
+}
+- (void)setStencilStoreAction:(MTLStoreAction)sa {
+ if(self.refused || !(self.deferredStores&DeferredStencilStore))return;
+ gDynamicStores++;
+ [self check:nmb_render_set_stencil_store(self.handle,sa) what:"setStencilStoreAction"];
+}
 // The runtime takes cull mode, winding and fill mode together; this encoder keeps Metal's defaults until each is set.
 - (void)raster {
  if(self.refused)return;
@@ -1246,8 +1300,16 @@ static void waitForResource(id resource) {
 - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)c stages:(MTLRenderStages)s {
  (void)s;for(NSUInteger i=0;i<c && h;i++)if(h[i])[self.commandBuffer.resourceOwners addObject:h[i]];
 }
-- (void)memoryBarrierWithScope:(MTLBarrierScope)s afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {(void)s;(void)after;(void)before;}
-- (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)c afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {(void)r;(void)c;(void)after;(void)before;}
+- (void)memoryBarrierWithScope:(MTLBarrierScope)s afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
+ if(self.refused || !s || !after || !before)return;
+ gRenderBarriers++;
+ [self check:nmb_encoder_barrier_scope(self.handle,s,after,before) what:"memoryBarrierWithScope"];
+}
+- (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)c afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
+ if(self.refused || !c || !after || !before)return;
+ gRenderBarriers++;
+ [self barrierResources:r count:c afterStages:after beforeStages:before];
+}
 - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages {[self fence:fence stages:stages update:true];}
 - (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages {[self fence:fence stages:stages update:false];}
 @end
@@ -1495,20 +1557,27 @@ static void scheduled(void *context);
   out.texture=texture.handle;out.level=a.level;out.slice=a.slice;out.depth_plane=a.depthPlane;out.load=a.loadAction;out.store=a.storeAction;
   return true;
  };
+ NBRenderEncoder *encoder=[NBRenderEncoder new];
+ auto markDeferred=[&](const NmbPassAttachment &a,uint16_t flag) {
+  if(a.texture && a.store==MTLStoreActionUnknown){encoder.deferredStores|=flag;gLateStores++;}
+ };
  for(unsigned i=0;i<8;i++) {
   MTLRenderPassColorAttachmentDescriptor *c=d.colorAttachments[i];
-  if(!attachment(c,pass.colors[i]))return [self refuseEncoder:[NBRenderEncoder new] why:@"foreign color attachment"];
+  if(!attachment(c,pass.colors[i]))return [self refuseEncoder:encoder why:@"foreign color attachment"];
+  markDeferred(pass.colors[i],1u<<i);
   pass.colors[i].clear[0]=c.clearColor.red;pass.colors[i].clear[1]=c.clearColor.green;pass.colors[i].clear[2]=c.clearColor.blue;pass.colors[i].clear[3]=c.clearColor.alpha;
  }
- if(!attachment(d.depthAttachment,pass.depth) || !attachment(d.stencilAttachment,pass.stencil))return [self refuseEncoder:[NBRenderEncoder new] why:@"foreign depth/stencil attachment"];
+ if(!attachment(d.depthAttachment,pass.depth) || !attachment(d.stencilAttachment,pass.stencil))return [self refuseEncoder:encoder why:@"foreign depth/stencil attachment"];
+ markDeferred(pass.depth,DeferredDepthStore);
+ markDeferred(pass.stencil,DeferredStencilStore);
  pass.depth.clear[0]=d.depthAttachment.clearDepth;pass.stencil.clear[0]=d.stencilAttachment.clearStencil;
  pass.width=d.renderTargetWidth;pass.height=d.renderTargetHeight;pass.array_length=d.renderTargetArrayLength;pass.samples=d.defaultRasterSampleCount;
  if(d.visibilityResultBuffer) {
-  if(![(id)d.visibilityResultBuffer isKindOfClass:[NBBuffer class]])return [self refuseEncoder:[NBRenderEncoder new] why:@"foreign visibility result buffer"];
+  if(![(id)d.visibilityResultBuffer isKindOfClass:[NBBuffer class]])return [self refuseEncoder:encoder why:@"foreign visibility result buffer"];
   [self trackResource:d.visibilityResultBuffer usage:MTLResourceUsageWrite];
   pass.visibility=[(NBBuffer *)d.visibilityResultBuffer handle];
  }
- return [self encoder:[NBRenderEncoder new] handle:self.committed?nullptr:nmb_render_encoder_new(_handle,&pass) what:@"renderCommandEncoder"];
+ return [self encoder:encoder handle:self.committed?nullptr:nmb_render_encoder_new(_handle,&pass) what:@"renderCommandEncoder"];
 }
 - (void)addScheduledHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_scheduledHandlers addObject:[block copy]];}}
 - (void)addCompletedHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_completedHandlers addObject:[block copy]];}}
@@ -2227,6 +2296,7 @@ static uint64_t askAnswer(SEL cmd,NSUInteger arg);
   [texture replaceRegion:MTLRegionMake2D(0,0,d.width,d.height) mipmapLevel:0 withBytes:bytes bytesPerRow:row];
   SweetMemoryOwner *owner=[SweetMemoryOwner new];owner.deallocator=deallocator;owner.bytes=bytes;owner.length=length;
   objc_setAssociatedObject(texture,&sweetMemoryOwnerKey,owner,OBJC_ASSOCIATION_RETAIN);
+  gCompressedTextureCopies++;
   return texture;
  }
  uint64_t row=nmb_device_linear_bytes_per_row(gDevice,d.pixelFormat,d.width);
@@ -2234,7 +2304,9 @@ static uint64_t askAnswer(SEL cmd,NSUInteger arg);
  if(!row || row*d.height>length){NBLOG(@"native-metal: newTextureWithBytesNoCopy: %lux%lu fmt %lu does not fit %lu bytes",(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.pixelFormat,(unsigned long)length);return nil;}
  id<MTLBuffer> buffer=[(id<MTLDevice>)self newBufferWithBytesNoCopy:bytes length:(length+page-1)&~(page-1) options:MTLResourceStorageModeShared deallocator:deallocator];
  if(!buffer)return nil;
- return (id<MTLTexture>)textureOnBuffer((NBBuffer *)buffer,d,0,row,false);
+ id<MTLTexture> texture=(id<MTLTexture>)textureOnBuffer((NBBuffer *)buffer,d,0,row,false);
+ if(texture)gRawTextureImports++;
+ return texture;
 }
 - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)d isHeapOrBufferBacked:(BOOL)backed {
  (void)backed;
@@ -2802,10 +2874,15 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
  {
   uint64_t pbytes=0;size_t pcnt=0;
   {std::lock_guard<std::mutex> lock(gTexturePoolLock);pbytes=gTexturePoolBytes;pcnt=gTexturePool.size();}
-  row("J no-copy cache ranges=%llu",(unsigned long long)gWrappedCacheRanges.load());
- row("J texpool hit=%llu miss=%llu live=%zu/%lluMB",(unsigned long long)gTexturePoolHits.load(),
+  row("J texpool hit=%llu miss=%llu live=%zu/%lluMB",(unsigned long long)gTexturePoolHits.load(),
    (unsigned long long)gTexturePoolMisses.load(),pcnt,(unsigned long long)(pbytes>>20));
  }
+ row("J no-copy cache ranges=%llu",(unsigned long long)gWrappedCacheRanges.load());
+ row("J render ops barriers=%llu compute=%llu stores=%llu deferred=%llu",
+  (unsigned long long)gRenderBarriers.load(),(unsigned long long)gComputeBarriers.load(),
+  (unsigned long long)gDynamicStores.load(),(unsigned long long)gLateStores.load());
+ row("J texture inputs swizzle=%llu raw=%llu compressed=%llu",
+  (unsigned long long)gSwizzledViews.load(),(unsigned long long)gRawTextureImports.load(),(unsigned long long)gCompressedTextureCopies.load());
  // The runtime's VkPipeline makings (the creation log, METAL2VULKAN_LOG_PIPELINES; they happen at draws, not at the state's creation) and
  // its shader cache: where the driver's compile time goes.
  uint64_t work[10]={};
