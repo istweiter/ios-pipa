@@ -54,7 +54,7 @@ static Timed gTimeSurfaceFlush;
 static std::atomic<uint64_t> gSurfaceFlushBytes,gSurfaceFlushDuplicates;
 static std::atomic<uint64_t> gWrappedCacheRanges;
 static std::atomic<uint64_t> gRenderBarriers,gComputeBarriers,gLateStores,gDynamicStores;
-static std::atomic<uint64_t> gSwizzledViews,gRawTextureImports,gCompressedTextureCopies;
+static std::atomic<uint64_t> gSwizzledViews,gRawTextureImports,gCompressedTextureCopies,gCompressedTextureRefreshes;
 struct EncodedWork {uint32_t passes,draws,dispatches,blits;uint64_t pixels;};
 struct CommitRecord {uint64_t committedUs=0,callbackUs=0,ageUs=0;int64_t scheduledUs=-1;uint32_t index=0;EncodedWork work={};};
 static CommitRecord gCommitRing[32];
@@ -146,6 +146,17 @@ static void waitForResource(id resource);
 @property(nonatomic,strong) id<MTLHeap> parentHeap;   // the heap that made the buffer, nil otherwise
 @property(nonatomic) int responsibleProcess;
 @end
+// A compressed texture cannot alias a linear allocation. Retain the caller's pages
+// and the most recent packed block upload so later CPU writes still reach the texture.
+@interface SweetMemoryOwner : NSObject
+@property(nonatomic,copy) void (^deallocator)(void *,NSUInteger);
+@property(nonatomic) void *bytes;
+@property(nonatomic) NSUInteger length,rowBytes,blockBytes;
+@property(nonatomic,strong) NSData *uploaded;
+@end
+@implementation SweetMemoryOwner
+- (void)dealloc {if(_deallocator)_deallocator(_bytes,_length);}
+@end
 @interface NBTexture : NBObject
 @property(nonatomic) NmbTexture *handle;
 @property(nonatomic) NmbTextureDescriptor descriptor;
@@ -156,6 +167,9 @@ static void waitForResource(id resource);
 @property(nonatomic) NSUInteger surfacePlane;
 @property(nonatomic) NSUInteger offset,rowBytes;
 @property(nonatomic,strong) id<MTLTexture> parent;
+@property(nonatomic,strong) SweetMemoryOwner *compressedBacking;
+@property(nonatomic,strong) NBTexture *compressedRoot;
+- (bool)refreshCompressedBacking;
 @property(nonatomic) NSUInteger parentRelativeLevel,parentRelativeSlice;
 @property(nonatomic,strong) id<MTLHeap> parentHeap;
 @property(nonatomic) int responsibleProcess;
@@ -307,6 +321,21 @@ static void recycleStandaloneTexture(NmbTexture *handle,const NmbTextureDescript
  for(NmbTexture *old:evicted)nmb_texture_release(old);
 }
 @implementation NBTexture
+- (bool)refreshCompressedBacking {
+ if(_compressedRoot)return [_compressedRoot refreshCompressedBacking];
+ SweetMemoryOwner *owner=_compressedBacking;
+ if(!owner)return true;
+ @synchronized(owner) {
+  if(owner.uploaded && !memcmp(owner.bytes,owner.uploaded.bytes,owner.blockBytes))return true;
+  NSData *updated=[NSData dataWithBytes:owner.bytes length:owner.blockBytes];
+  if(!updated)return false;
+  const uint64_t region[6]={0,0,0,_descriptor.width,_descriptor.height,1};
+  if(!nmb_texture_replace(_handle,region,0,0,updated.bytes,owner.rowBytes,owner.blockBytes,owner.blockBytes))return false;
+  if(owner.uploaded)gCompressedTextureRefreshes++;
+  owner.uploaded=updated;
+  return true;
+ }
+}
 - (void)dealloc {
  if(_handle) {
   if(_hasRequestDescriptor && !_surface && !_buffer && !_parent && !_parentHeap && !_noRecycle)
@@ -384,7 +413,8 @@ NB_RESOURCE_SPI
 - (id<MTLTexture>)view:(NmbTexture *)handle {
  if(!handle){NBLOG(@"native-metal: texture view refused: %@",lastError());return nil;}
  NBTexture *view=[NBTexture new];view.handle=handle;NmbTextureDescriptor descriptor;nmb_texture_describe(handle,&descriptor);view.descriptor=descriptor;
- view.parent=(id<MTLTexture>)self;view.buffer=_buffer;view.offset=_offset;view.rowBytes=_rowBytes;view.parentHeap=_parentHeap;
+ view.parent=(id<MTLTexture>)self;view.buffer=_buffer;
+ view.compressedRoot=_compressedRoot ?: (_compressedBacking?self:nil);view.offset=_offset;view.rowBytes=_rowBytes;view.parentHeap=_parentHeap;
  if(_surface){view.surface=(IOSurfaceRef)CFRetain(_surface);view.surfacePlane=_surfacePlane;}
  return (id<MTLTexture>)view;
 }
@@ -430,6 +460,7 @@ NB_RESOURCE_SPI
  [self replaceRegion:r mipmapLevel:level slice:0 withBytes:bytes bytesPerRow:row bytesPerImage:row*r.size.height];
 }
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image fromRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice {
+ if(![self refreshCompressedBacking]){NBLOG(@"native-metal: compressed texture refresh: %@",lastError());return;}
  const uint64_t region[6]={r.origin.x,r.origin.y,r.origin.z,r.size.width,r.size.height,r.size.depth};
  const uint64_t length=(r.size.depth>1?image*(r.size.depth-1):0)+row*r.size.height;
  if(!nmb_texture_get_bytes(_handle,bytes,row,image,length,region,level,slice))NBLOG(@"native-metal: getBytes refused: %@",lastError());
@@ -962,6 +993,7 @@ static void notified(void *context,uint64_t value) {
 @property(nonatomic) uint32_t commitIndex;
 @property(nonatomic,strong) NSMutableArray *scheduledHandlers,*completedHandlers;
 @property(nonatomic,strong) NSMutableSet *imports,*writtenImports;
+@property(nonatomic,strong) NSMutableSet<NBTexture *> *compressedTextures;
 // Runtime handles retain GPU storage, but only the Objective-C owner retains
 // a no-copy deallocator, its memory owner and texture/heap ancestry.
 @property(nonatomic,strong) NSMutableSet *resourceOwners;
@@ -1455,6 +1487,14 @@ static void scheduled(void *context);
 - (void)trackResource:(id)resource usage:(MTLResourceUsage)usage {
  if(!resource)return;
  [_resourceOwners addObject:resource];
+ if([resource isKindOfClass:[NBTexture class]]) {
+  NBTexture *texture=(NBTexture *)resource;
+  NBTexture *root=texture.compressedRoot ?: (texture.compressedBacking?texture:nil);
+  if(root) {
+   if(!_compressedTextures)_compressedTextures=[NSMutableSet set];
+   [_compressedTextures addObject:root];
+  }
+ }
  if(!usesImportedPages(resource))return;
  [_imports addObject:resource];
  if(usage&MTLResourceUsageWrite)[_writtenImports addObject:resource];
@@ -1621,7 +1661,7 @@ static void scheduled(void *context);
  endPipaSurfaceWrites(pipaWritePorts);
  // Actual GPU completion (or a local refusal that never submitted) is the
  // release point. A retained completed command must not pin every old frame.
- [_imports removeAllObjects];[_writtenImports removeAllObjects];[_resourceOwners removeAllObjects];
+ [_imports removeAllObjects];[_writtenImports removeAllObjects];[_resourceOwners removeAllObjects];_compressedTextures=nil;
  @synchronized(gInFlight){[gInFlight removeObject:self];}
  NSArray *completedHandlers;
  @synchronized(self){
@@ -1650,6 +1690,14 @@ static void scheduled(void *context);
  dispatch_group_enter(_handlers);
  dispatch_group_enter(_schedulingHandlers);
  @synchronized(gInFlight){[gInFlight addObject:self];}
+ if(!self.encodeFailure) {
+  for(NBTexture *texture in _compressedTextures) {
+   if(![texture refreshCompressedBacking]) {
+    [self refuse:[@"compressed texture refresh: " stringByAppendingString:lastError()]];
+    break;
+   }
+  }
+ }
  if(!self.encodeFailure && !beginPipaSurfaceWrites(_writtenImports,pipaWritePorts)) {
   [self refuse:@"PIPA SURF SYNC: could not reserve an IOSurface for GPU writes"];
  }
@@ -2114,16 +2162,6 @@ static bool sweetBlock(MTLPixelFormat f, uint32_t *bw, uint32_t *bh, uint32_t *b
  default: return false;
  }
 }
-// Keeps a no-copy texture's memory owner until the texture goes (its deallocator runs then).
-@interface SweetMemoryOwner : NSObject
-@property(nonatomic,copy) void (^deallocator)(void *,NSUInteger);
-@property(nonatomic) void *bytes;
-@property(nonatomic) NSUInteger length;
-@end
-@implementation SweetMemoryOwner
-- (void)dealloc {if(_deallocator)_deallocator(_bytes,_length);}
-@end
-static char sweetMemoryOwnerKey;
 // SweetMetal2's MTLTextureLayout (Metal SPI: AGXTextureLayout's protocol on Apple's GPUs): a linear layout of `row`-byte rows.
 @interface SweetTextureLayout : NSObject
 - (instancetype)initWithRow:(uint64_t)row height:(uint64_t)height texel:(uint64_t)texel;
@@ -2286,18 +2324,26 @@ static uint64_t askAnswer(SEL cmd,NSUInteger arg);
  }
  uint32_t bw=0,bh=0,bb=0;
  if(sweetBlock(d.pixelFormat,&bw,&bh,&bb)) {
-  /* compressed: no linear texture of it exists, so a texture of its own, filled from the caller's blocks (packed rows) */
-  const NSUInteger row=(d.width+bw-1)/bw*bb,rows=(d.height+bh-1)/bh;
-  if(row*rows>length){NBLOG(@"native-metal: newTextureWithBytesNoCopy: %lux%lu fmt %lu needs %lu bytes, has %lu",(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.pixelFormat,(unsigned long)(row*rows),(unsigned long)length);return nil;}
+  const NSUInteger blocks=1+(d.width-1)/bw,rows=1+(d.height-1)/bh;
+  if(blocks>length/bb || rows>length/(blocks*bb)) {
+   NBLOG(@"native-metal: newTextureWithBytesNoCopy: compressed %lux%lu fmt %lu exceeds %lu bytes",
+         (unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.pixelFormat,(unsigned long)length);
+   return nil;
+  }
   MTLTextureDescriptor *own=[d copy];
   own.storageMode=MTLStorageModeShared;
-  id<MTLTexture> texture=[(id<MTLDevice>)self newTextureWithDescriptor:own];
+  NBTexture *texture=(NBTexture *)[(id<MTLDevice>)self newTextureWithDescriptor:own];
   if(!texture)return nil;
-  [texture replaceRegion:MTLRegionMake2D(0,0,d.width,d.height) mipmapLevel:0 withBytes:bytes bytesPerRow:row];
-  SweetMemoryOwner *owner=[SweetMemoryOwner new];owner.deallocator=deallocator;owner.bytes=bytes;owner.length=length;
-  objc_setAssociatedObject(texture,&sweetMemoryOwnerKey,owner,OBJC_ASSOCIATION_RETAIN);
+  SweetMemoryOwner *owner=[SweetMemoryOwner new];
+  owner.bytes=bytes;owner.length=length;owner.rowBytes=blocks*bb;owner.blockBytes=owner.rowBytes*rows;
+  texture.compressedBacking=owner;
+  if(![texture refreshCompressedBacking]) {
+   NBLOG(@"native-metal: newTextureWithBytesNoCopy compressed upload: %@",lastError());
+   return nil;
+  }
+  owner.deallocator=deallocator;
   gCompressedTextureCopies++;
-  return texture;
+  return (id<MTLTexture>)texture;
  }
  uint64_t row=nmb_device_linear_bytes_per_row(gDevice,d.pixelFormat,d.width);
  if(row && row*d.height>length && length%d.height==0)row=length/d.height;
@@ -2881,8 +2927,9 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
  row("J render ops barriers=%llu compute=%llu stores=%llu deferred=%llu",
   (unsigned long long)gRenderBarriers.load(),(unsigned long long)gComputeBarriers.load(),
   (unsigned long long)gDynamicStores.load(),(unsigned long long)gLateStores.load());
- row("J texture inputs swizzle=%llu raw=%llu compressed=%llu",
-  (unsigned long long)gSwizzledViews.load(),(unsigned long long)gRawTextureImports.load(),(unsigned long long)gCompressedTextureCopies.load());
+ row("J texture inputs swizzle=%llu raw=%llu compressed=%llu refreshed=%llu",
+  (unsigned long long)gSwizzledViews.load(),(unsigned long long)gRawTextureImports.load(),
+  (unsigned long long)gCompressedTextureCopies.load(),(unsigned long long)gCompressedTextureRefreshes.load());
  // The runtime's VkPipeline makings (the creation log, METAL2VULKAN_LOG_PIPELINES; they happen at draws, not at the state's creation) and
  // its shader cache: where the driver's compile time goes.
  uint64_t work[10]={};

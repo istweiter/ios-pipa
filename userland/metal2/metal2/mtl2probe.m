@@ -236,9 +236,8 @@ check_no_copy(id<MTLDevice> device)
 }
 
 #ifdef PIPA_MTL2PROBE_AIR
-/* Sample a nonidentity view and verify the actual GPU output. */
-static int
-check_swizzled_view(id<MTLDevice> device)
+static id<MTLComputePipelineState>
+make_invert_pipeline(id<MTLDevice> device)
 {
 	void *bundle = dlopen("/System/Library/Extensions/SweetMetal2.bundle/HotMetal2", RTLD_LAZY | RTLD_LOCAL);
 	id<MTLLibrary> (*library_with_air)(const void *, size_t) = bundle ?
@@ -251,10 +250,17 @@ check_swizzled_view(id<MTLDevice> device)
 	NSError *error = nil;
 	id<MTLComputePipelineState> state = function ?
 	    [device newComputePipelineStateWithFunction:function error:&error] : nil;
-	if (!state) {
-		printf("PIPA_MTL2PROBE_SWIZZLE shader setup failed: %s\n", error.description.UTF8String ?: "fixture missing");
+	if (!state)
+		printf("PIPA_MTL2PROBE_SHADER setup failed: %s\n", error.description.UTF8String ?: "fixture missing");
+	return state;
+}
+
+/* Sample a nonidentity view and verify the actual GPU output. */
+static int
+check_swizzled_view(id<MTLDevice> device, id<MTLComputePipelineState> state)
+{
+	if (!state)
 		return 1;
-	}
 	const NSUInteger row = RENDER_SIDE * 4;
 	uint8_t pixels[RENDER_SIDE * RENDER_SIDE * 4];
 	MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
@@ -312,6 +318,111 @@ check_swizzled_view(id<MTLDevice> device)
 	    (unsigned long)bad, RENDER_SIDE * RENDER_SIDE, pixels[0], pixels[1], pixels[2], pixels[3]);
 	return bad != 0;
 }
+
+@protocol PipaCompressedTextureDevice <NSObject>
+- (id<MTLTexture>)newTextureWithBytesNoCopy:(void *)bytes length:(NSUInteger)length
+    descriptor:(MTLTextureDescriptor *)descriptor deallocator:(void (^)(void *, NSUInteger))deallocator;
+@end
+
+/* LDR ASTC void-extent blocks. Each block is an opaque primary color. */
+static unsigned
+astc_channel(NSUInteger block_x, NSUInteger block_y, unsigned phase)
+{
+	return (unsigned)((block_x * 2 + block_y + phase) % 3);
+}
+
+static void
+fill_astc_blocks(uint8_t *bytes, unsigned phase)
+{
+	const NSUInteger blocks = RENDER_SIDE / 4;
+	const uint8_t header[8] = {0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+	for (NSUInteger y = 0; y < blocks; ++y) {
+		for (NSUInteger x = 0; x < blocks; ++x) {
+			uint8_t *block = bytes + (y * blocks + x) * 16;
+			memcpy(block, header, sizeof(header));
+			memset(block + 8, 0, 6);
+			memset(block + 8 + 2 * astc_channel(x, y, phase), 0xff, 2);
+			memset(block + 14, 0xff, 2);
+		}
+	}
+}
+
+static int
+check_compressed_no_copy(id<MTLDevice> device, id<MTLComputePipelineState> state)
+{
+	const NSUInteger page = (NSUInteger)getpagesize();
+	const NSUInteger block_bytes = (RENDER_SIDE / 4) * (RENDER_SIDE / 4) * 16;
+	const NSUInteger length = (block_bytes + page - 1) & ~(page - 1);
+	const NSUInteger row = RENDER_SIDE * 4;
+	SEL wrap = @selector(newTextureWithBytesNoCopy:length:descriptor:deallocator:);
+	if (!state || ![device respondsToSelector:wrap]) {
+		printf("PIPA_COMPRESSED_NOCOPY shader or texture SPI missing\n");
+		return 1;
+	}
+	uint8_t *bytes = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+	if (bytes == MAP_FAILED) {
+		printf("PIPA_COMPRESSED_NOCOPY mmap failed\n");
+		return 1;
+	}
+	fill_astc_blocks(bytes, 0);
+	MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatASTC_4x4_LDR
+	    width:RENDER_SIDE height:RENDER_SIDE mipmapped:NO];
+	desc.storageMode = MTLStorageModeShared;
+	desc.usage = MTLTextureUsageShaderRead;
+	id<PipaCompressedTextureDevice> raw_device = (id<PipaCompressedTextureDevice>)device;
+	id<MTLTexture> source = [raw_device newTextureWithBytesNoCopy:bytes length:length
+	    descriptor:desc deallocator:^(void *address, NSUInteger size) { munmap(address, size); }];
+	if (!source) {
+		munmap(bytes, length);
+		printf("PIPA_COMPRESSED_NOCOPY ASTC import failed\n");
+		return 1;
+	}
+	desc.pixelFormat = MTLPixelFormatRGBA8Unorm;
+	desc.usage = MTLTextureUsageShaderWrite;
+	id<MTLTexture> output = [device newTextureWithDescriptor:desc];
+	id<MTLCommandQueue> queue = [device newCommandQueue];
+	const MTLSize grid = MTLSizeMake(RENDER_SIDE, RENDER_SIDE, 1);
+	const MTLSize group = MTLSizeMake(8, 8, 1);
+	const MTLRegion region = MTLRegionMake2D(0, 0, RENDER_SIDE, RENDER_SIDE);
+	uint8_t result[RENDER_SIDE * RENDER_SIDE * 4];
+	NSUInteger bad_total = 0;
+	for (unsigned phase = 0; phase < 3; ++phase) {
+		id<MTLCommandBuffer> commands = [queue commandBuffer];
+		id<MTLComputeCommandEncoder> compute = [commands computeCommandEncoder];
+		if (!output || !compute) {
+			printf("PIPA_COMPRESSED_NOCOPY output or encoder missing\n");
+			return 1;
+		}
+		[compute setComputePipelineState:state];
+		[compute setTexture:source atIndex:0];
+		[compute setTexture:output atIndex:1];
+		[compute dispatchThreads:grid threadsPerThreadgroup:group];
+		[compute endEncoding];
+		/* Supply new blocks after encoding. The current command must read the new phase. */
+		fill_astc_blocks(bytes, phase);
+		complete_commands(commands);
+		if (commands.status != MTLCommandBufferStatusCompleted) {
+			printf("PIPA_COMPRESSED_NOCOPY phase=%u command failed: %s\n",
+			    phase, commands.error.description.UTF8String ?: "none");
+			return 1;
+		}
+		memset(result, 0, sizeof(result));
+		[output getBytes:result bytesPerRow:row fromRegion:region mipmapLevel:0];
+		NSUInteger bad = 0;
+		for (NSUInteger y = 0; y < RENDER_SIDE; ++y) {
+			for (NSUInteger x = 0; x < RENDER_SIDE; ++x) {
+				uint8_t expected[4] = {255, 255, 255, 255};
+				expected[astc_channel(x / 4, y / 4, phase)] = 0;
+				bad += memcmp(result + y * row + x * 4, expected, sizeof(expected)) != 0;
+			}
+		}
+		printf("PIPA_COMPRESSED_NOCOPY phase=%u %s bad=%lu/%u rgba=%02x,%02x,%02x,%02x\n",
+		    phase, bad ? "FAIL" : "PASS", (unsigned long)bad, RENDER_SIDE * RENDER_SIDE,
+		    result[0], result[1], result[2], result[3]);
+		bad_total += bad;
+	}
+	return bad_total != 0;
+}
 #endif
 
 static void
@@ -368,8 +479,11 @@ main(int argc, char **argv)
 			if (render_clear_readback(device, YES) != 0 && result == 0)
 				result = 5;
 #ifdef PIPA_MTL2PROBE_AIR
-			if (check_swizzled_view(device) != 0 && result == 0)
+			id<MTLComputePipelineState> state = make_invert_pipeline(device);
+			if (check_swizzled_view(device, state) != 0 && result == 0)
 				result = 6;
+			if (check_compressed_no_copy(device, state) != 0 && result == 0)
+				result = 7;
 #endif
 		}
 		fflush(stdout);
