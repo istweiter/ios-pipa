@@ -663,7 +663,7 @@ sweet_fix_init(void)
 			fprintf(stderr, "fixlog: %s: BYSetupAssistantNeedsToRun -> NO: %s\n", me,
 			    hook_jump("BYSetupAssistantNeedsToRun", (void *)fix_setup_done) ? "hooked" : "NOT FOUND");
 		}
-		if (mirror_on) {
+		if (mirror_on && access("/var/local/mtl2-telemetry", F_OK) == 0) {
 			if (mirror_all) {
 				fprintf(stderr, "fixlog: %s: os_log_type_enabled -> always: %s\n", me,
 				    hook_jump("os_log_type_enabled", (void *)fix_log_enabled) ? "hooked" : "NOT FOUND");

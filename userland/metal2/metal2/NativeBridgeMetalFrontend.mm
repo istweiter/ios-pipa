@@ -20,6 +20,7 @@
 #include <unordered_map>
 #include <vector>
 #include <sys/mman.h>
+#include <unistd.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
 #include <execinfo.h>
@@ -59,6 +60,7 @@ struct EncodedWork {uint32_t passes,draws,dispatches,blits;uint64_t pixels;};
 struct CommitRecord {uint64_t committedUs=0,callbackUs=0,ageUs=0;int64_t scheduledUs=-1;uint32_t index=0;EncodedWork work={};};
 static CommitRecord gCommitRing[32];
 static std::mutex gCommitLock;
+static bool gTraceFrames;
 static std::mutex gProblemLock;
 static char gLastProblems[2][200];
 static void noteProblem(NSString *what) {
@@ -616,9 +618,9 @@ static void flushImportedPages(NSMutableSet *resources) {
  gSurfaceFlushDuplicates+=(uint64_t)(ranges.end()-last);
  if(wrappedRanges)gWrappedCacheRanges+=wrappedRanges;
  for(auto it=ranges.begin();it!=last;++it) {
-  const uint64_t began=nowUs();
+  const uint64_t began=gTraceFrames ? nowUs() : 0;
   sys_dcache_flush(reinterpret_cast<void *>(it->first),it->second);
-  gSurfaceFlushBytes+=it->second;gTimeSurfaceFlush.add(began);
+  if(gTraceFrames){gSurfaceFlushBytes+=it->second;gTimeSurfaceFlush.add(began);}
  }
 }
 static NBTexture *textureOnBuffer(NBBuffer *buffer,MTLTextureDescriptor *d,NSUInteger offset,NSUInteger row,bool surface) {
@@ -1662,7 +1664,7 @@ static void scheduled(void *context);
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value timeout:(uint32_t)timeout {(void)timeout;[self event:event value:value signal:false];}
 // The runtime has submitted the work. Deliver scheduling without waiting for GPU completion.
 - (void)didSchedule {
- {
+ if(gTraceFrames) {
   const uint64_t took=nowUs()-self.committedUs;
   std::lock_guard<std::mutex> lock(gCommitLock);
   CommitRecord &r=gCommitRing[self.commitIndex%32];
@@ -1706,13 +1708,15 @@ static void scheduled(void *context);
 - (void)commit {
  if(self.committed){NBLOG(@"native-metal: commit twice");return;}
  self.committed=YES;
- self.committedUs=nowUs();
- {
+ if(gTraceFrames) {
+  self.committedUs=nowUs();
   std::lock_guard<std::mutex> lock(gCommitLock);
   // Assign once under the same lock as publication. A concurrent commit cannot reuse this index.
   const uint32_t index=(uint32_t)(gCommits.fetch_add(1)+1);self.commitIndex=index;
   CommitRecord &r=gCommitRing[index%32];
   r={};r.index=index;r.committedUs=self.committedUs;r.ageUs=self.committedUs-createdUs;r.work=encodedWork;
+ } else {
+  gCommits.fetch_add(1,std::memory_order_relaxed);
  }
  dispatch_group_enter(_handlers);
  dispatch_group_enter(_schedulingHandlers);
@@ -1742,19 +1746,19 @@ static void scheduled(void *context);
 }
 - (void)waitUntilCompleted {
  if(!self.committed)return;
- const uint64_t began=nowUs();
+ const uint64_t began=gTraceFrames ? nowUs() : 0;
  if(!self.failedLocally)nmb_command_buffer_wait(_handle,0);
  dispatch_group_wait(_handlers,DISPATCH_TIME_FOREVER);
- gTimeWaitCompleted.add(began);
+ if(gTraceFrames)gTimeWaitCompleted.add(began);
 }
 - (void)waitUntilScheduled {
  if(!self.committed)return;
- const uint64_t began=nowUs();
+ const uint64_t began=gTraceFrames ? nowUs() : 0;
  if(!self.failedLocally && !nmb_command_buffer_wait_scheduled(_handle)){
   NBLOG(@"native-metal: waitUntilScheduled refused: %@",lastError());return;
  }
  dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);
- gTimeWaitScheduled.add(began);
+ if(gTraceFrames)gTimeWaitScheduled.add(began);
 }
 @end
 static void scheduled(void *context) {[(__bridge NBCommandBuffer *)context didSchedule];}
@@ -1762,7 +1766,7 @@ static void scheduled(void *context) {[(__bridge NBCommandBuffer *)context didSc
 static void completed(void *context) {
  gCompleted++;
  NBCommandBuffer *commandBuffer=(__bridge_transfer NBCommandBuffer *)context;
- {
+ if(gTraceFrames) {
   const uint64_t took=nowUs()-commandBuffer.committedUs;
   gTimeEncodeToCommit.count++;gTimeEncodeToCommit.total+=took;
   uint64_t seen=gTimeEncodeToCommit.slowest.load();while(took>seen && !gTimeEncodeToCommit.slowest.compare_exchange_weak(seen,took)){}
@@ -2757,6 +2761,8 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
  if(!gDevice){NBLOG(@"native-metal: device refused: %s",nmb_last_error());return nil;}
  const char *logPipelines=getenv("HOT_MTL2_LOG_PIPELINES");
  if(!logPipelines)logPipelines=getenv("SWEET_MTL2_LOG_PIPELINES");
+ gTraceFrames=(logPipelines && !strcmp(logPipelines,"1")) ||
+  access("/var/local/mtl2-telemetry",F_OK)==0;
  if(cache && logPipelines && !strcmp(logPipelines,"1")){gJournalPath=std::string(cache)+"/pipelines.log";gJournalBegan=nowUs();}
  char name[128]={};nmb_device_name(gDevice,name,sizeof name);gName=[NSString stringWithUTF8String:name];gRegistryID=registryID;
  // The target families supportsFamily: answers true, with the rows of Apple's tables the device does not meet in them (nmb_device_family_waivers).

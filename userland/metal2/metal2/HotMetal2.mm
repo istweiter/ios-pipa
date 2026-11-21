@@ -253,10 +253,9 @@ static bool listed(void)
 		NSString *bundle = [[NSBundle bundleForClass:[HotMTL2Device class]] bundlePath];
 		NSString *turnip = [bundle stringByAppendingPathComponent:@"libvulkan_freedreno.dylib"];
 		char cache[256];
-		mkdir("/var/local/m2v-cache", 0777);
-		chmod("/var/local/m2v-cache", 0777);
+		mkdir("/var/local/m2v-cache", 0755);
 		snprintf(cache, sizeof(cache), "/var/local/m2v-cache/%s", getprogname());
-		mkdir(cache, 0777);
+		mkdir(cache, 0700);
 		if (access(cache, W_OK) != 0) {
 			/* a sandboxed process: its own caches directory */
 			char dir[256];
@@ -339,9 +338,12 @@ static bool listed(void)
 		if (vk)
 			dladdr(vk, &tu);
 		sm2_log("images: HotMetal2 %p, libvulkan_freedreno %p", self.dli_fbase, tu.dli_fbase);
-		/* backboardd: idle background shader priming (+90 s, QOS_CLASS_BACKGROUND) + optional 10 s telemetry */
-		if (device && !strcmp(getprogname(), "backboardd")) {
-			hot_prime_shaders_start((id<MTLDevice>)device, "/var/local/mtl2-primelist", 90);
+		/* A normal boot uses the persistent shader cache as QuartzCore fills it.
+		 * Explicit developer sessions can still prime shaders and sample timings. */
+		if (device && !strcmp(getprogname(), "backboardd") &&
+		    access("/var/local/mtl2-telemetry", F_OK) == 0) {
+			if (access("/var/local/mtl2-primelist", R_OK) == 0)
+				hot_prime_shaders_start((id<MTLDevice>)device, "/var/local/mtl2-primelist", 90);
 			dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
 				for (;;) {
 					sleep(10);
