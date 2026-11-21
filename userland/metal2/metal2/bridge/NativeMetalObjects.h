@@ -38,6 +38,8 @@ void nmb_device_release(NmbDevice *);
 size_t nmb_device_name(const NmbDevice *, char *out, size_t size);
 uint64_t nmb_device_max_buffer_length(const NmbDevice *);
 // Pipeline makings (count, total us, longest us, waited us, failed), sink messages (info, warning+), shader cache hits/misses/writes.
+/* Pitched imports, refusals, shadow textures, and scheduled copies. */
+bool nmb_device_surface_stats(const NmbDevice *, uint64_t out[4]);
 bool nmb_device_work_stats(const NmbDevice *, uint64_t out[10]);
 /* Artifact lookups and driver pipeline records are separate cache layers. */
 struct NmbShaderCacheStats {

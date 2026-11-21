@@ -9,7 +9,10 @@
 
 #include <fcntl.h>
 #ifdef PIPA_MTL2PROBE_AIR
+#import <IOSurface/IOSurfaceRef.h>
 #include <dlfcn.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #endif
 #include <stdio.h>
 #include <stdlib.h>
@@ -423,6 +426,155 @@ check_compressed_no_copy(id<MTLDevice> device, id<MTLComputePipelineState> state
 	}
 	return bad_total != 0;
 }
+static uint8_t
+atlas_value(NSUInteger x, NSUInteger y, unsigned revision)
+{
+	return (uint8_t)(x * 17 + y * 29 + revision * 61);
+}
+
+/* Keep the IOSurface-backed view while the CPU changes its pixels between dispatches. */
+static BOOL
+check_glyph_atlas(id<MTLDevice> device, id<MTLComputePipelineState> state,
+    const char *policy, BOOL scalar, NSUInteger requested_pitch)
+{
+	const NSUInteger width = scalar ? 131 : (requested_pitch == 160 ? 37 : 61);
+	const NSUInteger height = 48;
+	void *bundle = dlopen("/System/Library/Extensions/SweetMetal2.bundle/HotMetal2", RTLD_LAZY | RTLD_NOLOAD);
+	bool (*surface_stats)(uint64_t *) = bundle ? dlsym(bundle, "native_bridge_metal_surface_stats") : NULL;
+	uint64_t before[4] = {0}, after[4] = {0};
+	const BOOL have_stats = surface_stats && surface_stats(before);
+	if (bundle)
+		dlclose(bundle);
+	const NSUInteger bytes_per_pixel = scalar ? 1 : 4;
+	const uint32_t fourcc = scalar ? UINT32_C(0x4c303038) : UINT32_C(0x42475241); /* L008 or BGRA */
+	NSDictionary *properties = @{
+		(__bridge NSString *)kIOSurfaceWidth: @(width),
+		(__bridge NSString *)kIOSurfaceHeight: @(height),
+		(__bridge NSString *)kIOSurfaceBytesPerElement: @(bytes_per_pixel),
+		(__bridge NSString *)kIOSurfaceBytesPerRow: @(requested_pitch),
+		(__bridge NSString *)kIOSurfacePixelFormat: @(fourcc),
+	};
+	IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)properties);
+	if (!surface) {
+		printf("PIPA_PADDED_READ %s %s IOSurfaceCreate failed\n", policy, scalar ? "R8" : "BGRA8");
+		return NO;
+	}
+	const MTLPixelFormat format = scalar ? MTLPixelFormatR8Unorm : MTLPixelFormatBGRA8Unorm;
+	MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+	    width:width height:height mipmapped:NO];
+	desc.storageMode = MTLStorageModeShared;
+	desc.usage = MTLTextureUsageShaderRead;
+	id<MTLTexture> source = [device newTextureWithDescriptor:desc iosurface:surface plane:0];
+	desc.pixelFormat = MTLPixelFormatRGBA8Unorm;
+	desc.usage = MTLTextureUsageShaderWrite;
+	id<MTLTexture> output = [device newTextureWithDescriptor:desc];
+	id<MTLCommandQueue> queue = [device newCommandQueue];
+	const NSUInteger pitch = IOSurfaceGetBytesPerRow(surface);
+	const NSUInteger size = IOSurfaceGetAllocSize(surface);
+	const char *name = scalar ? "R8" : "BGRA8";
+	BOOL passed = source && output && queue && pitch == requested_pitch && pitch > width * bytes_per_pixel &&
+	    size && pitch <= size / height;
+	if (!passed)
+		printf("PIPA_PADDED_READ %s %s setup failed src=%d dst=%d pitch=%lu\n",
+		    policy, name, source != nil, output != nil, (unsigned long)pitch);
+	for (unsigned rev = 0; passed && rev < 2; ++rev) {
+		kern_return_t lock = IOSurfaceLock(surface, 0, NULL);
+		uint8_t *base = lock == KERN_SUCCESS ? IOSurfaceGetBaseAddress(surface) : NULL;
+		if (base) {
+			for (NSUInteger y = 0; y < height; ++y) {
+				memset(base + y * pitch, 0xde, pitch);
+				for (NSUInteger x = 0; x < width; ++x) {
+					uint8_t *pixel = base + y * pitch + x * bytes_per_pixel;
+					const uint8_t value = atlas_value(x, y, rev);
+					pixel[0] = scalar ? value : value ^ 0x9a;
+					if (!scalar) {
+						pixel[1] = value ^ 0x35;
+						pixel[2] = value;
+						pixel[3] = 0xff;
+					}
+				}
+			}
+		}
+		if (lock == KERN_SUCCESS && IOSurfaceUnlock(surface, 0, NULL) != KERN_SUCCESS)
+			base = NULL;
+		id<MTLCommandBuffer> commands = [queue commandBuffer];
+		id<MTLComputeCommandEncoder> compute = [commands computeCommandEncoder];
+		if (!base || !compute) {
+			printf("PIPA_PADDED_READ %s %s lock/encoder failed lock=%d\n", policy, name, lock);
+			passed = NO;
+			break;
+		}
+		[compute setComputePipelineState:state];
+		[compute setTexture:source atIndex:0];
+		[compute setTexture:output atIndex:1];
+		[compute dispatchThreads:MTLSizeMake(width, height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+		[compute endEncoding];
+		complete_commands(commands);
+		if (commands.status != MTLCommandBufferStatusCompleted) {
+			printf("PIPA_PADDED_READ %s %s command failed: %s\n",
+			    policy, name, commands.error.description.UTF8String ?: "none");
+			passed = NO;
+			break;
+		}
+		NSMutableData *result = [NSMutableData dataWithLength:height * width * 4];
+		[output getBytes:result.mutableBytes bytesPerRow:width * 4
+		    fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0];
+		const uint8_t *actual = result.bytes;
+		NSUInteger bad = 0;
+		for (NSUInteger y = 0; y < height; ++y) {
+			for (NSUInteger x = 0; x < width; ++x) {
+				const uint8_t value = atlas_value(x, y, rev);
+				const uint8_t expected[4] = {255 - value,
+				    scalar ? 255 : 255 - (value ^ 0x35),
+				    scalar ? 255 : 255 - (value ^ 0x9a), 255};
+				bad += memcmp(actual + (y * width + x) * 4, expected, sizeof(expected)) != 0;
+			}
+		}
+		printf("PIPA_PADDED_READ %s %s rev=%u pitch=%lu %s bad=%lu/%lu\n", policy, name, rev,
+		    (unsigned long)pitch, bad ? "FAIL" : "PASS", (unsigned long)bad,
+		    (unsigned long)(width * height));
+		passed = bad == 0;
+	}
+	if (have_stats && surface_stats(after))
+		printf("PIPA_PADDED_PATH %s %s pitch=%lu imported=%llu refused=%llu shadow=%llu copies=%llu\n",
+		    policy, name, (unsigned long)pitch, (unsigned long long)(after[0] - before[0]),
+		    (unsigned long long)(after[1] - before[1]), (unsigned long long)(after[2] - before[2]),
+		    (unsigned long long)(after[3] - before[3]));
+	else
+		printf("PIPA_PADDED_PATH %s counters unavailable\n", policy);
+	CFRelease(surface);
+	return passed;
+}
+
+static int
+check_padded_reads(id<MTLDevice> device, id<MTLComputePipelineState> state, const char *policy)
+{
+	if (!state)
+		return 1;
+	BOOL scalar = check_glyph_atlas(device, state, policy, YES, 160);
+	BOOL color = check_glyph_atlas(device, state, policy, NO, 160);
+	BOOL aligned = check_glyph_atlas(device, state, policy, NO, 256);
+	return !scalar || !color || !aligned;
+}
+
+static void
+compare_alias_reads(void)
+{
+	char path[] = "/usr/local/bin/pipa-mtl2probe";
+	char *args[] = {path, "--padded-reads-alias", NULL};
+	char *env[] = {"PATH=/usr/bin:/bin:/usr/sbin:/sbin", NULL};
+	pid_t pid;
+	fflush(stdout);
+	int error = posix_spawn(&pid, path, NULL, NULL, args, env);
+	if (error != 0) {
+		printf("PIPA_PADDED_READ alias spawn error=%d\n", error);
+		return;
+	}
+	int status;
+	if (waitpid(pid, &status, 0) == pid)
+		printf("PIPA_PADDED_READ alias child status=%#x\n", status);
+}
+
 #endif
 
 static void
@@ -453,7 +605,13 @@ dump_file(const char *path)
 int
 main(int argc, char **argv)
 {
+#ifdef PIPA_MTL2PROBE_AIR
+	const BOOL alias_only = argc == 2 && strcmp(argv[1], "--padded-reads-alias") == 0;
+	if (alias_only)
+		setenv("SWEET_M2V_SHADOW_PADDED_READS", "0", 1);
+#else
 	(void)argc;
+#endif
 	int result = 0;
 
 	@autoreleasepool {
@@ -471,6 +629,10 @@ main(int argc, char **argv)
 			result = 2;
 		}
 		fflush(stdout);
+#ifdef PIPA_MTL2PROBE_AIR
+		if (alias_only)
+			return device ? check_padded_reads(device, make_invert_pipeline(device), "alias") : 2;
+#endif
 		if (device != nil) {
 			if (render_clear_readback(device, NO) != 0)
 				result = 3;
@@ -484,6 +646,12 @@ main(int argc, char **argv)
 				result = 6;
 			if (check_compressed_no_copy(device, state) != 0 && result == 0)
 				result = 7;
+			const char *shadow = getenv("SWEET_M2V_SHADOW_PADDED_READS");
+			if (shadow && strcmp(shadow, "1") == 0) {
+				if (check_padded_reads(device, state, "shadow") != 0 && result == 0)
+					result = 8;
+				compare_alias_reads();
+			}
 #endif
 		}
 		fflush(stdout);

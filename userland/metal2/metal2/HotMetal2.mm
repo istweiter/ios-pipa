@@ -224,8 +224,10 @@ static bool listed(void)
 				char *eq = strchr(line, '=');
 				if (line[0] != '#' && eq) {
 					*eq = 0;
-					setenv(line, eq + 1, 1);
-					sm2_log("env %s=%s", line, eq + 1);
+					// Allow an explicit per-process choice for the padded texture comparison.
+					const bool paddedPolicy = strcmp(line, "SWEET_M2V_SHADOW_PADDED_READS") == 0;
+					setenv(line, eq + 1, paddedPolicy ? 0 : 1);
+					sm2_log("env %s=%s", line, getenv(line) ?: eq + 1);
 				}
 			}
 			fclose(ef);

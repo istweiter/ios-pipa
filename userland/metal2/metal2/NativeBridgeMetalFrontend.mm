@@ -2892,6 +2892,10 @@ extern "C" size_t native_bridge_metal_benchmark(id device,const char *metallib,u
  }
  return at;
 }
+// The probe distinguishes a direct import from an automatic fallback.
+extern "C" __attribute__((visibility("default"))) bool native_bridge_metal_surface_stats(uint64_t out[4]) {
+ return gDevice && nmb_device_surface_stats(gDevice,out);
+}
 // The telemetry table the plugin streams to the kernel's log: newline-separated rows of at most 90 characters.
 extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
  size_t at=0;out[0]=0;
@@ -2930,6 +2934,12 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
  row("J texture inputs swizzle=%llu raw=%llu compressed=%llu refreshed=%llu",
   (unsigned long long)gSwizzledViews.load(),(unsigned long long)gRawTextureImports.load(),
   (unsigned long long)gCompressedTextureCopies.load(),(unsigned long long)gCompressedTextureRefreshes.load());
+ uint64_t surfaces[4]={};
+ if(native_bridge_metal_surface_stats(surfaces)) {
+  row("J surface paths pitch=%llu refusals=%llu shadow=%llu copies=%llu",
+   (unsigned long long)surfaces[0],(unsigned long long)surfaces[1],(unsigned long long)surfaces[2],
+   (unsigned long long)surfaces[3]);
+ }
  // The runtime's VkPipeline makings (the creation log, METAL2VULKAN_LOG_PIPELINES; they happen at draws, not at the state's creation) and
  // its shader cache: where the driver's compile time goes.
  uint64_t work[10]={};

@@ -168,10 +168,11 @@ pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_
         let mut options = DeviceOptions::default();
         options.loader = Some(PathBuf::from(loader.to_string_lossy().into_owned()));
         options.metal_level = Some(MetalLevel::NEWEST);
-        // Keep the default in-place path. The diagnostic switch makes padded writers use
-        // the runtime's copy-in/copy-back image while keeping the existing read alias path.
+        // Compare the read-alias path with copies that address only the declared texels.
         options.policy.padded_reads =
-            if matches!(std::env::var("SWEET_M2V_SHADOW_PADDED_WRITES").as_deref(), Ok("1")) {
+            if matches!(std::env::var("SWEET_M2V_SHADOW_PADDED_READS").as_deref(), Ok("1")) {
+                PaddedReadsPolicy::Shadow
+            } else if matches!(std::env::var("SWEET_M2V_SHADOW_PADDED_WRITES").as_deref(), Ok("1")) {
                 PaddedReadsPolicy::Alias
             } else {
                 PaddedReadsPolicy::AliasWrites
@@ -262,6 +263,26 @@ pub extern "C" fn nmb_device_work_stats(device: *const NmbDevice, out: *mut u64)
         out[7] = cache.hits;
         out[8] = cache.misses;
         out[9] = cache.writes;
+        Ok(true)
+    })
+}
+
+/// # Safety
+/// `out` must point to four writable words.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_device_surface_stats(device: *const NmbDevice, out: *mut u64) -> bool {
+    guard(false, || {
+        if out.is_null() {
+            return Err("null surface stats".into());
+        }
+        let counts = get(device)?.0.work_counts();
+        let values = [
+            counts.pitched_host_images,
+            counts.pitched_host_image_refusals,
+            counts.shadowed_textures,
+            counts.shadow_copies,
+        ];
+        unsafe { std::ptr::copy_nonoverlapping(values.as_ptr(), out, values.len()) };
         Ok(true)
     })
 }
