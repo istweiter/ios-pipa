@@ -1,6 +1,6 @@
 # Metal through metal2vulkan + Turnip (SweetMetal2)
 
-Metal for iOS 16.7 on the Mi 10T's Adreno 650 the way IOS-26-Hot runs it on the Adreno 640: Apple's Metal.framework
+Metal for iOS/iPadOS 16.7 on Pipa's Adreno 650, adapted from IOS-26-Hot's graphics stack. Apple's Metal.framework
 loads **SweetMetal2.bundle** (named by the kernel's `IOAcceleratorES` service, `SweetAccelerator`, with boot-arg
 `sweetmtl=2`); the bundle's device (UniXNU's NativeBridgeMetalFrontend) records Metal's commands, metal2vulkan turns
 them and Apple's AIR shaders into Vulkan, and **Turnip** (Mesa's Vulkan driver for Adreno) runs them on the GPU through
@@ -10,7 +10,7 @@ the kernel's NativeAdreno user client (`turnip/NativeAdrenoABI.h`).
 
 | Part | Source | Licence |
 |---|---|---|
-| `metal2/` (HotMetal2.mm, NativeBridgeMetalFrontend.mm, HotPrimeShaders.h, m2vtest.c, Info.plist) | [IOS-26-Hot](https://github.com/nithinyadavamaraboina-online/IOS-26-Hot) `phone/metal2` at d249939b (2026-11-01), unchanged | MIT (`LICENSE.IOS-26-Hot`) |
+| `metal2/` (HotMetal2.mm, NativeBridgeMetalFrontend.mm, HotPrimeShaders.h, m2vtest.c, Info.plist) | [IOS-26-Hot](https://github.com/nithinyadavamaraboina-online/IOS-26-Hot) `phone/metal2` at d249939b (2026-11-01), with Pipa changes | MIT (`LICENSE.IOS-26-Hot`) |
 | `metal2/bridge/` (NativeMetalBridge.rs, NativeMetalObjects.rs/.h, patches/) | the same; the bridge is UniXNU's NativeMetal | MIT (`metal2/bridge/LICENSE`) |
 | `turnip/` (NativeAdrenoABI.h, vktest.c, v2test.cpp, shaders/, patches/) | IOS-26-Hot `phone/turnip` at d249939b, unchanged | MIT |
 | `build-turnip-ios.sh`, `build-m2v-bridge.sh`, `ios-cc`, `*/build.sh` | IOS-26-Hot's `tools/` and build scripts, paths changed for this repository | MIT |
@@ -31,7 +31,7 @@ re-done here on this kernel's own GPU core (xnu 0170, `bsd/dev/sweet_gpu.c`).
 
 1. `sweetmtl=1`: the kernel publishes the GPU for Vulkan only (no Metal plug-in named): `vktest` checks Turnip.
 2. `m2vtest`: the bridge.
-3. `sweetmtl=2` with SweetMetal2.bundle in /System/Library/Extensions: Metal clients (backboardd always; others listed
+3. `sweetmtl=2` with SweetMetal2.bundle in /System/Library/Extensions: Metal clients (backboardd by default, with a CPU fallback after device loss; others listed
    in `/var/local/mtl2-clients`, `*` for all) get the device; CoreAnimation renders through Metal. Without the GL bridge
    (no libsweet-ca injection) in those boots.
 
