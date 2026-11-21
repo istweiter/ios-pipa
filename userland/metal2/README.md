@@ -39,6 +39,23 @@ Run-time switches the plug-in reads (files on the phone): `/var/local/mtl2.log` 
 `/var/local/mtl2-clients`, `/var/local/mtl2-env` (KEY=VALUE lines), `/var/local/mtl2-tu-debug` (TU_DEBUG),
 `/var/local/mtl2-telemetry`.
 
+### Pipa daily boot
+
+Extract the matching `sweet-metal2` and `sweet-userland` artifacts in the repository root.
+Build the ADT with `--files-from tools/root-files/metal2-daily.txt` as its only Metal2 file list.
+Keep the board's firmware and root settings. Use these Metal2 and display boot arguments:
+
+```text
+sweetmtl=2 sweetgpulevel=2 pipafb_native=1 pipaflip=1 pipasurfsync=2 sweetfb_hz=60
+sweetfb_noconsole=1 sweetlog=0 sweetfb_stats=0 sweetcpustats=0 sweettop=0
+sweetinject=/usr/local/lib/libsweet-fix.dylib:configd
+```
+
+Merge the `configd` group into an existing `sweetinject` value if it has other groups.
+Keep the normal Pipa GPU bring-up options, including `sweetgpu=22 sweetgpukeep=1`.
+The daily profile leaves GPU acquisition to backboardd and starts only cache and Sileo setup.
+Use the diagnostic file list separately when you need the probe.
+
 ### Isolating Metal.framework device discovery
 
 The `sweet-metal2` artifact also contains `bin/pipa-mtl2probe`. It calls
