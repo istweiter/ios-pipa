@@ -52,6 +52,7 @@ static Timed gTimeResourceWait;
 static std::atomic<uint64_t> gResourceChecks,gResourceSkipped;
 static Timed gTimeSurfaceFlush;
 static std::atomic<uint64_t> gSurfaceFlushBytes,gSurfaceFlushDuplicates;
+static std::atomic<uint64_t> gWrappedCacheRanges;
 struct EncodedWork {uint32_t passes,draws,dispatches,blits;uint64_t pixels;};
 struct CommitRecord {uint64_t committedUs=0,callbackUs=0,ageUs=0;int64_t scheduledUs=-1;uint32_t index=0;EncodedWork work={};};
 static CommitRecord gCommitRing[32];
@@ -427,6 +428,25 @@ static IOSurfaceRef importedSurface(id item) {
  return nullptr;
 }
 
+static NBBuffer *wrappedBuffer(id item) {
+ NBBuffer *buffer=nil;
+ if([item isKindOfClass:[NBBuffer class]])buffer=(NBBuffer *)item;
+ else if([item isKindOfClass:[NBTexture class]])buffer=(NBBuffer *)[(NBTexture *)item buffer];
+ return buffer.wrapped?buffer:nil;
+}
+
+static bool usesImportedPages(id item) {
+ if([item isKindOfClass:[NBTexture class]]) {
+  NBTexture *texture=(NBTexture *)item;
+  return texture.surface || [(NBBuffer *)texture.buffer wrapped];
+ }
+ if([item isKindOfClass:[NBBuffer class]]) {
+  NBBuffer *buffer=(NBBuffer *)item;
+  return buffer.surfaceOwner || buffer.wrapped;
+ }
+ return false;
+}
+
 static constexpr uint32_t kPipaSurfaceSync = 0x50495041;
 
 static io_connect_t pipaSurfaceSyncConnection() {
@@ -495,28 +515,34 @@ static bool beginPipaSurfaceWrites(NSMutableSet *surfaces,std::vector<mach_port_
  return true;
 }
 
-// A command can use many independent imports/views of one IOSurface. Their
-// owners keep the mapping live through this phase. Maintain each exact CPU
-// range once; no address identity or decision is carried into another phase
-// or command, and distinct/partially overlapping ranges retain their calls.
-static void flushSurfaces(NSMutableSet *surfaces) {
- if(!surfaces.count)return;
+// Imported pages keep their original CPU mapping, which the GPU does not snoop.
+// The retained owners keep those mappings live across submission and completion.
+static void flushImportedPages(NSMutableSet *resources) {
+ if(!resources.count)return;
  std::vector<std::pair<uintptr_t,size_t>> ranges;
- ranges.reserve(surfaces.count);
+ ranges.reserve(resources.count);
  const size_t page=(size_t)getpagesize();
- for(id item in surfaces) {
-  IOSurfaceRef surface=importedSurface(item);
-  if(!surface)continue;
-  void *rawBase=IOSurfaceGetBaseAddress(surface);
-  const size_t allocation=IOSurfaceGetAllocSize(surface);
-  if(!rawBase || !allocation)continue;
-  const uintptr_t base=reinterpret_cast<uintptr_t>(rawBase)&~(page-1);
-  const size_t span=((reinterpret_cast<uintptr_t>(rawBase)-base)+allocation+page-1)&~(page-1);
-  ranges.emplace_back(base,span);
+ uint64_t wrappedRanges=0;
+ for(id item in resources) {
+  if(IOSurfaceRef surface=importedSurface(item)) {
+   void *rawBase=IOSurfaceGetBaseAddress(surface);
+   const size_t allocation=IOSurfaceGetAllocSize(surface);
+   if(!rawBase || !allocation)continue;
+   const uintptr_t base=reinterpret_cast<uintptr_t>(rawBase)&~(page-1);
+   const size_t span=((reinterpret_cast<uintptr_t>(rawBase)-base)+allocation+page-1)&~(page-1);
+   ranges.emplace_back(base,span);
+  } else if(NBBuffer *buffer=wrappedBuffer(item)) {
+   const size_t bytes=buffer.length;
+   if(!bytes)continue;
+   ranges.emplace_back(reinterpret_cast<uintptr_t>(buffer.wrapped),bytes);
+   wrappedRanges++;
+  }
  }
+ // A texture view and its buffer may record the same CPU range.
  std::sort(ranges.begin(),ranges.end());
  const auto last=std::unique(ranges.begin(),ranges.end());
  gSurfaceFlushDuplicates+=(uint64_t)(ranges.end()-last);
+ if(wrappedRanges)gWrappedCacheRanges+=wrappedRanges;
  for(auto it=ranges.begin();it!=last;++it) {
   const uint64_t began=nowUs();
   sys_dcache_flush(reinterpret_cast<void *>(it->first),it->second);
@@ -919,7 +945,7 @@ static void notified(void *context,uint64_t value) {
 @property(nonatomic) uint64_t committedUs;
 @property(nonatomic) uint32_t commitIndex;
 @property(nonatomic,strong) NSMutableArray *scheduledHandlers,*completedHandlers;
-@property(nonatomic,strong) NSMutableSet *surfaces,*writtenSurfaces;
+@property(nonatomic,strong) NSMutableSet *imports,*writtenImports;
 // Runtime handles retain GPU storage, but only the Objective-C owner retains
 // a no-copy deallocator, its memory owner and texture/heap ancestry.
 @property(nonatomic,strong) NSMutableSet *resourceOwners;
@@ -928,6 +954,7 @@ static void notified(void *context,uint64_t value) {
 @property(nonatomic) BOOL schedulingDelivered;
 @property(nonatomic,strong) NSMutableDictionary *userDict;
 - (void)refuse:(NSString *)what;
+- (void)trackResource:(id)resource usage:(MTLResourceUsage)usage;
 @end
 @interface NBEncoder : NBObject
 @property(nonatomic) NmbEncoder *handle;
@@ -971,21 +998,16 @@ static void waitForResource(id resource) {
 - (void)buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {
  if(_refused)return;
  if(buffer && ![(id)buffer isKindOfClass:[NBBuffer class]]){[_commandBuffer refuse:@"foreign buffer"];return;}
- if(buffer) {
-  [_commandBuffer.resourceOwners addObject:buffer];
-  if([(NBBuffer *)buffer surfaceOwner]){[_commandBuffer.surfaces addObject:buffer];[_commandBuffer.writtenSurfaces addObject:buffer];}
- }
+ [_commandBuffer trackResource:buffer usage:MTLResourceUsageRead|MTLResourceUsageWrite];
  [self check:nmb_encoder_set_buffer(_handle,stage,buffer?[(NBBuffer *)buffer handle]:nullptr,offset,(uint32_t)index) what:"setBuffer"];
 }
 - (void)texture:(id<MTLTexture>)texture index:(NSUInteger)index stage:(uint32_t)stage {
  if(_refused)return;
  if(texture && ![(id)texture isKindOfClass:[NBTexture class]]){[_commandBuffer refuse:@"foreign texture"];return;}
- if(texture)[_commandBuffer.resourceOwners addObject:texture];
- if(texture && [(NBTexture *)texture surface]) {
-  NBTexture *t=(NBTexture *)texture;
-  [_commandBuffer.surfaces addObject:t];
-  const MTLTextureUsage u=t.usage;
-  if(!u || (u&MTLTextureUsageShaderWrite))[_commandBuffer.writtenSurfaces addObject:t];
+ if(texture) {
+  const MTLTextureUsage usage=texture.usage;
+  const bool mayWrite=!usage || (usage&MTLTextureUsageShaderWrite);
+  [_commandBuffer trackResource:texture usage:mayWrite?MTLResourceUsageWrite:MTLResourceUsageRead];
  }
  [self check:nmb_encoder_set_texture(_handle,stage,texture?[(NBTexture *)texture handle]:nullptr,(uint32_t)index) what:"setTexture"];
 }
@@ -1007,13 +1029,7 @@ static void waitForResource(id resource) {
  [self check:update?nmb_encoder_update_fence(_handle,handle,stages):nmb_encoder_wait_fence(_handle,handle,stages) what:update?"updateFence":"waitForFence"];
 }
 - (void)retainUsedResource:(id)r usage:(MTLResourceUsage)u {
- if(!r)return;
- [_commandBuffer.resourceOwners addObject:r];
- if(([r isKindOfClass:[NBTexture class]] && [(NBTexture *)r surface]) ||
-    ([r isKindOfClass:[NBBuffer class]] && [(NBBuffer *)r surfaceOwner])) {
-  [_commandBuffer.surfaces addObject:r];
-  if(u&MTLResourceUsageWrite)[_commandBuffer.writtenSurfaces addObject:r];
- }
+ [_commandBuffer trackResource:r usage:u];
 }
 - (void)updateFence:(id<MTLFence>)fence {[self fence:fence stages:0 update:true];}
 - (void)waitForFence:(id<MTLFence>)fence {[self fence:fence stages:0 update:false];}
@@ -1203,7 +1219,7 @@ static void waitForResource(id resource) {
                 instanceCount:(NSUInteger)i baseVertex:(NSInteger)v baseInstance:(NSUInteger)bi {
  if(self.refused)return;
  if(![(id)b isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"foreign index buffer"];return;}
- [self.commandBuffer.resourceOwners addObject:b];
+ [self.commandBuffer trackResource:b usage:MTLResourceUsageRead];
  gDraws++;self.commandBuffer->encodedWork.draws++;
  [self check:nmb_render_draw_indexed(self.handle,t,(uint32_t)n,k,[(NBBuffer *)b handle],o,(uint32_t)i,(int32_t)v,(uint32_t)bi) what:"drawIndexedPrimitives"];
 }
@@ -1247,8 +1263,7 @@ static void waitForResource(id resource) {
  for(size_t i=0;i<count;i++)if(![objects[i] isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"missing or foreign blit buffer"];return false;}
  for(size_t i=0;i<count;i++) {
   id o=objects[i];
-  [self.commandBuffer.resourceOwners addObject:o];
-  if([(NBBuffer *)o surfaceOwner])[self.commandBuffer.surfaces addObject:o];
+  [self.commandBuffer trackResource:o usage:MTLResourceUsageRead];
  }
  return true;
 }
@@ -1257,25 +1272,24 @@ static void waitForResource(id resource) {
  for(size_t i=0;i<count;i++) {
   id o=objects[i];
   if(![o isKindOfClass:[NBTexture class]]){[self.commandBuffer refuse:@"missing or foreign blit texture"];return false;}
-  [self.commandBuffer.resourceOwners addObject:o];
-  if([(NBTexture *)o surface])[self.commandBuffer.surfaces addObject:o];
+  [self.commandBuffer trackResource:o usage:MTLResourceUsageRead];
  }
  return true;
 }
 - (void)copyFromBuffer:(id<MTLBuffer>)s sourceOffset:(NSUInteger)so toBuffer:(id<MTLBuffer>)d destinationOffset:(NSUInteger)dO size:(NSUInteger)n {
  if(![self buffers:NB_OBJECTS(s,d) count:2])return;
- if([(NBBuffer *)d surfaceOwner])[self.commandBuffer.writtenSurfaces addObject:d];
+ [self.commandBuffer trackResource:d usage:MTLResourceUsageWrite];
  [self check:nmb_blit_copy_buffer(self.handle,[(NBBuffer *)s handle],so,[(NBBuffer *)d handle],dO,n) what:"copyFromBuffer:toBuffer:"];
 }
 - (void)fillBuffer:(id<MTLBuffer>)b range:(NSRange)r value:(uint8_t)v {
  if(![self buffers:NB_OBJECTS(b) count:1])return;
- if([(NBBuffer *)b surfaceOwner])[self.commandBuffer.writtenSurfaces addObject:b];
+ [self.commandBuffer trackResource:b usage:MTLResourceUsageWrite];
  [self check:nmb_blit_fill_buffer(self.handle,[(NBBuffer *)b handle],r.location,r.location+r.length,v) what:"fillBuffer"];
 }
 - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)z
               toTexture:(id<MTLTexture>)d destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)dO {
  if(![self textures:NB_OBJECTS(s,d) count:2])return;
- if([(NBTexture *)d surface])[self.commandBuffer.writtenSurfaces addObject:d];
+ [self.commandBuffer trackResource:d usage:MTLResourceUsageWrite];
  const uint64_t a[3]={so.x,so.y,so.z},size[3]={z.width,z.height,z.depth},b[3]={dO.x,dO.y,dO.z};
  [self check:nmb_blit_copy_texture(self.handle,[(NBTexture *)s handle],ss,sl,a,size,[(NBTexture *)d handle],ds,dl,b) what:"copyFromTexture:toTexture:"];
 }
@@ -1294,14 +1308,14 @@ static void waitForResource(id resource) {
             sourceSize:(MTLSize)z toTexture:(id<MTLTexture>)d destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level
      destinationOrigin:(MTLOrigin)dO {
  if(![self buffers:NB_OBJECTS(s) count:1] || ![self textures:NB_OBJECTS(d) count:1])return;
- if([(NBTexture *)d surface])[self.commandBuffer.writtenSurfaces addObject:d];
+ [self.commandBuffer trackResource:d usage:MTLResourceUsageWrite];
  const uint64_t size[3]={z.width,z.height,z.depth},b[3]={dO.x,dO.y,dO.z};
  [self check:nmb_blit_buffer_to_texture(self.handle,[(NBBuffer *)s handle],o,row,image,size,[(NBTexture *)d handle],slice,level,b) what:"copyFromBuffer:toTexture:"];
 }
 - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)z
                toBuffer:(id<MTLBuffer>)d destinationOffset:(NSUInteger)o destinationBytesPerRow:(NSUInteger)row destinationBytesPerImage:(NSUInteger)image {
  if(![self textures:NB_OBJECTS(s) count:1] || ![self buffers:NB_OBJECTS(d) count:1])return;
- if([(NBBuffer *)d surfaceOwner])[self.commandBuffer.writtenSurfaces addObject:d];
+ [self.commandBuffer trackResource:d usage:MTLResourceUsageWrite];
  const uint64_t a[3]={so.x,so.y,so.z},size[3]={z.width,z.height,z.depth};
  [self check:nmb_blit_texture_to_buffer(self.handle,[(NBTexture *)s handle],slice,level,a,size,[(NBBuffer *)d handle],o,row,image) what:"copyFromTexture:toBuffer:"];
 }
@@ -1363,7 +1377,7 @@ static void waitForResource(id resource) {
 }
 - (void)generateMipmapsForTexture:(id<MTLTexture>)t {
  if(![self textures:NB_OBJECTS(t) count:1])return;
- if([(NBTexture *)t surface])[self.commandBuffer.writtenSurfaces addObject:t];
+ [self.commandBuffer trackResource:t usage:MTLResourceUsageWrite];
  [self check:nmb_blit_generate_mipmaps(self.handle,[(NBTexture *)t handle]) what:"generateMipmapsForTexture"];
 }
 - (void)synchronizeResource:(id<MTLResource>)r {(void)r;}
@@ -1376,8 +1390,15 @@ static void waitForResource(id resource) {
 static void completed(void *context);
 static void scheduled(void *context);
 @implementation NBCommandBuffer
+- (void)trackResource:(id)resource usage:(MTLResourceUsage)usage {
+ if(!resource)return;
+ [_resourceOwners addObject:resource];
+ if(!usesImportedPages(resource))return;
+ [_imports addObject:resource];
+ if(usage&MTLResourceUsageWrite)[_writtenImports addObject:resource];
+}
 - (instancetype)init {
- if((self=[super init])){_scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];_surfaces=[NSMutableSet set];_writtenSurfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];_handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();}
+ if((self=[super init])){_scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];_imports=[NSMutableSet set];_writtenImports=[NSMutableSet set];_resourceOwners=[NSMutableSet set];_handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();}
  if(self)createdUs=nowUs();
  return self;
 }
@@ -1469,8 +1490,8 @@ static void scheduled(void *context);
  auto attachment=[&](MTLRenderPassAttachmentDescriptor *a,NmbPassAttachment &out)->bool {
   if(!a.texture)return true;
   if(![(id)a.texture isKindOfClass:[NBTexture class]])return false;
-  NBTexture *texture=(NBTexture *)a.texture;if(texture.surface){[_surfaces addObject:texture];[_writtenSurfaces addObject:texture];}
-  [_resourceOwners addObject:texture];
+  NBTexture *texture=(NBTexture *)a.texture;
+  [self trackResource:texture usage:MTLResourceUsageWrite];
   out.texture=texture.handle;out.level=a.level;out.slice=a.slice;out.depth_plane=a.depthPlane;out.load=a.loadAction;out.store=a.storeAction;
   return true;
  };
@@ -1484,7 +1505,7 @@ static void scheduled(void *context);
  pass.width=d.renderTargetWidth;pass.height=d.renderTargetHeight;pass.array_length=d.renderTargetArrayLength;pass.samples=d.defaultRasterSampleCount;
  if(d.visibilityResultBuffer) {
   if(![(id)d.visibilityResultBuffer isKindOfClass:[NBBuffer class]])return [self refuseEncoder:[NBRenderEncoder new] why:@"foreign visibility result buffer"];
-  [_resourceOwners addObject:d.visibilityResultBuffer];
+  [self trackResource:d.visibilityResultBuffer usage:MTLResourceUsageWrite];
   pass.visibility=[(NBBuffer *)d.visibilityResultBuffer handle];
  }
  return [self encoder:[NBRenderEncoder new] handle:self.committed?nullptr:nmb_render_encoder_new(_handle,&pass) what:@"renderCommandEncoder"];
@@ -1525,13 +1546,13 @@ static void scheduled(void *context);
  // deadlock checks. The queue's completionQueue routes completed handlers only.
  run();
 }
-// After completion (or a refusal): invalidate the CPU's view of GPU-written imported surfaces, then completed handlers, once.
+// Invalidate pages written by the GPU before releasing display readers or invoking completed handlers.
 - (void)finish {
- if(!self.failedLocally)flushSurfaces(_writtenSurfaces);
+ if(!self.failedLocally)flushImportedPages(_writtenImports);
  endPipaSurfaceWrites(pipaWritePorts);
  // Actual GPU completion (or a local refusal that never submitted) is the
  // release point. A retained completed command must not pin every old frame.
- [_surfaces removeAllObjects];[_writtenSurfaces removeAllObjects];[_resourceOwners removeAllObjects];
+ [_imports removeAllObjects];[_writtenImports removeAllObjects];[_resourceOwners removeAllObjects];
  @synchronized(gInFlight){[gInFlight removeObject:self];}
  NSArray *completedHandlers;
  @synchronized(self){
@@ -1560,11 +1581,11 @@ static void scheduled(void *context);
  dispatch_group_enter(_handlers);
  dispatch_group_enter(_schedulingHandlers);
  @synchronized(gInFlight){[gInFlight addObject:self];}
- if(!self.encodeFailure && !beginPipaSurfaceWrites(_writtenSurfaces,pipaWritePorts)) {
+ if(!self.encodeFailure && !beginPipaSurfaceWrites(_writtenImports,pipaWritePorts)) {
   [self refuse:@"PIPA SURF SYNC: could not reserve an IOSurface for GPU writes"];
  }
  if(!self.encodeFailure) {
-  flushSurfaces(_surfaces);
+  flushImportedPages(_imports);
   // Completion owns this reference; the runtime orders the non-owning scheduled callback before it.
   void *context=(__bridge_retained void *)self;
   if(nmb_command_buffer_on_completed(_handle,completed,context) &&
@@ -2781,7 +2802,8 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
  {
   uint64_t pbytes=0;size_t pcnt=0;
   {std::lock_guard<std::mutex> lock(gTexturePoolLock);pbytes=gTexturePoolBytes;pcnt=gTexturePool.size();}
-  row("J texpool hit=%llu miss=%llu live=%zu/%lluMB",(unsigned long long)gTexturePoolHits.load(),
+  row("J no-copy cache ranges=%llu",(unsigned long long)gWrappedCacheRanges.load());
+ row("J texpool hit=%llu miss=%llu live=%zu/%lluMB",(unsigned long long)gTexturePoolHits.load(),
    (unsigned long long)gTexturePoolMisses.load(),pcnt,(unsigned long long)(pbytes>>20));
  }
  // The runtime's VkPipeline makings (the creation log, METAL2VULKAN_LOG_PIPELINES; they happen at draws, not at the state's creation) and

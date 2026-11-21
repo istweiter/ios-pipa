@@ -1,10 +1,8 @@
 /*
  * One-shot Metal.framework discovery probe for ios-pipa.
  *
- * Launched from configd after the system has settled. This deliberately asks
- * Metal.framework for only its system device: it distinguishes "the OS never
- * loads SweetMetal2" from a failure while opening the kernel GPU client,
- * without submitting work or changing the display's renderer.
+ * Launched from configd to check device discovery, offscreen rendering and
+ * coherence of caller-owned memory imported through Metal.framework.
  */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -14,6 +12,7 @@
 #include <stdlib.h>
 #include <signal.h>
 #include <stdint.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <string.h>
 #include <unistd.h>
@@ -28,6 +27,20 @@ gpu_timeout(int signo)
 	static const char message[] = "PIPA_MTL2PROBE_GPU_TIMEOUT after 30 seconds\n";
 	(void)write(STDOUT_FILENO, message, sizeof(message) - 1);
 	_exit(124);
+}
+
+static void
+complete_commands(id<MTLCommandBuffer> commands)
+{
+	/* Keep a broken GPU wait from wedging the system's diagnostic runner. */
+	struct sigaction action = {0};
+	action.sa_handler = gpu_timeout;
+	sigemptyset(&action.sa_mask);
+	(void)sigaction(SIGALRM, &action, NULL);
+	alarm(30);
+	[commands commit];
+	[commands waitUntilCompleted];
+	alarm(0);
 }
 
 /* Exercise the actual Metal frontend and verify pixels returned by the GPU. */
@@ -89,15 +102,7 @@ render_clear_readback(id<MTLDevice> device)
 	    destinationBytesPerRow:row_bytes destinationBytesPerImage:byte_count];
 	[blit endEncoding];
 
-	/* Keep a broken GPU wait from wedging the system's diagnostic runner. */
-	struct sigaction action = {0};
-	action.sa_handler = gpu_timeout;
-	sigemptyset(&action.sa_mask);
-	(void)sigaction(SIGALRM, &action, NULL);
-	alarm(30);
-	[commands commit];
-	[commands waitUntilCompleted];
-	alarm(0);
+	complete_commands(commands);
 
 	if ([commands status] != MTLCommandBufferStatusCompleted) {
 		printf("PIPA_MTL2PROBE_RENDER_COMMAND_FAILED status=%lu error=%s\n",
@@ -126,6 +131,100 @@ render_clear_readback(id<MTLDevice> device)
 	}
 	printf("PIPA_MTL2PROBE_RENDER_PASS pixels=%u first=00,00,ff,ff\n", RENDER_SIDE * RENDER_SIDE);
 	return 0;
+}
+
+/* A CPU-to-GPU-to-CPU round trip through the public no-copy API. */
+static int
+check_no_copy(id<MTLDevice> device)
+{
+	const NSUInteger pitch = RENDER_SIDE * 8;
+	const NSUInteger page = (NSUInteger)getpagesize();
+	const NSUInteger length = (pitch * RENDER_SIDE + page - 1) & ~(page - 1);
+	void *source = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+	void *target = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+	void (^release_pages)(void *, NSUInteger) = ^(void *bytes, NSUInteger size) {
+		munmap(bytes, size);
+	};
+	__attribute__((objc_precise_lifetime)) id<MTLBuffer> input = source == MAP_FAILED ? nil : [device newBufferWithBytesNoCopy:source
+	    length:length options:MTLResourceStorageModeShared deallocator:release_pages];
+	__attribute__((objc_precise_lifetime)) id<MTLBuffer> output = target == MAP_FAILED ? nil : [device newBufferWithBytesNoCopy:target
+	    length:length options:MTLResourceStorageModeShared deallocator:release_pages];
+	if (!input && source != MAP_FAILED)
+		munmap(source, length);
+	if (!output && target != MAP_FAILED)
+		munmap(target, length);
+	id<MTLCommandQueue> queue = [device newCommandQueue];
+	if (!input || !output || !queue) {
+		printf("PIPA_MTL2PROBE_NOCOPY setup input=%d output=%d queue=%d\n",
+		    input != nil, output != nil, queue != nil);
+		return 1;
+	}
+
+	uint8_t *source_bytes = input.contents;
+	uint8_t *target_bytes = output.contents;
+	if (!source_bytes || !target_bytes || source_bytes != source || target_bytes != target) {
+		printf("PIPA_MTL2PROBE_NOCOPY imported pointer mismatch\n");
+		return 1;
+	}
+	for (NSUInteger i = 0; i < length; i++)
+		source_bytes[i] = (uint8_t)(0x5a ^ (i * 13 + i / 64));
+	memset(target_bytes, 0xa5, length);
+
+	id<MTLCommandBuffer> commands = [queue commandBuffer];
+	id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+	if (!blit) {
+		printf("PIPA_MTL2PROBE_NOCOPY no blit encoder\n");
+		return 1;
+	}
+	[blit copyFromBuffer:input sourceOffset:0 toBuffer:output destinationOffset:0 size:length];
+	[blit endEncoding];
+	complete_commands(commands);
+	if (commands.status != MTLCommandBufferStatusCompleted) {
+		printf("PIPA_MTL2PROBE_NOCOPY blit failed: %s\n", commands.error.description.UTF8String ?: "none");
+		return 1;
+	}
+	NSUInteger bad_bytes = 0;
+	for (NSUInteger i = 0; i < length; i++)
+		bad_bytes += source_bytes[i] != target_bytes[i];
+	printf("PIPA_MTL2PROBE_NOCOPY blit %s bad=%lu/%lu\n", bad_bytes ? "FAIL" : "PASS",
+	    (unsigned long)bad_bytes, (unsigned long)length);
+
+	MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+	    width:RENDER_SIDE height:RENDER_SIDE mipmapped:NO];
+	desc.usage = MTLTextureUsageRenderTarget;
+	desc.storageMode = MTLStorageModeShared;
+	id<MTLTexture> texture = [output newTextureWithDescriptor:desc offset:0 bytesPerRow:pitch];
+	if (!texture) {
+		printf("PIPA_MTL2PROBE_NOCOPY no padded texture\n");
+		return 1;
+	}
+	MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+	pass.colorAttachments[0].texture = texture;
+	pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+	pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+	pass.colorAttachments[0].clearColor = MTLClearColorMake(1.0, 0.0, 0.0, 1.0);
+	commands = [queue commandBuffer];
+	id<MTLRenderCommandEncoder> render = [commands renderCommandEncoderWithDescriptor:pass];
+	if (!render) {
+		printf("PIPA_MTL2PROBE_NOCOPY no render encoder\n");
+		return 1;
+	}
+	[render endEncoding];
+	complete_commands(commands);
+	if (commands.status != MTLCommandBufferStatusCompleted) {
+		printf("PIPA_MTL2PROBE_NOCOPY clear failed: %s\n", commands.error.description.UTF8String ?: "none");
+		return 1;
+	}
+	NSUInteger bad_pixels = 0;
+	for (NSUInteger y = 0; y < RENDER_SIDE; y++) {
+		for (NSUInteger x = 0; x < RENDER_SIDE; x++) {
+			const uint8_t *pixel = target_bytes + y * pitch + x * 4;
+			bad_pixels += pixel[0] != 0 || pixel[1] != 0 || pixel[2] != 0xff || pixel[3] != 0xff;
+		}
+	}
+	printf("PIPA_MTL2PROBE_NOCOPY padded-clear %s bad=%lu/%u\n",
+	    bad_pixels ? "FAIL" : "PASS", (unsigned long)bad_pixels, RENDER_SIDE * RENDER_SIDE);
+	return bad_bytes || bad_pixels;
 }
 
 static void
@@ -174,8 +273,12 @@ main(int argc, char **argv)
 			result = 2;
 		}
 		fflush(stdout);
-		if (device != nil && render_clear_readback(device) != 0)
-			result = 3;
+		if (device != nil) {
+			if (render_clear_readback(device) != 0)
+				result = 3;
+			if (check_no_copy(device) != 0 && result == 0)
+				result = 4;
+		}
 		fflush(stdout);
 
 		/* The plugin logs synchronously; let its final device line reach disk. */
