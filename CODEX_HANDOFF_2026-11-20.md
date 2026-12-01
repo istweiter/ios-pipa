@@ -1,38 +1,64 @@
-# Handoff: iOS/iPadOS on Xiaomi Pad 6 (Pipa)
+# Handoff for iOS and iPadOS on Xiaomi Pad 6
 
-## Move to another Codex account
+Updated 2026-12-01. The filename still points to the original 2026-11-20 handoff. [NOTES.md](NOTES.md) records the earlier experiments in order.
 
-- The working tree is local at `/home/fx-mod/ios-pipa` in WSL Ubuntu 26.04. On this same Windows profile, sign into the other Codex account and open that existing folder; this keeps local files and build artifacts.
-- GitHub fork: `istweiter/ios-pipa`, branch `main`. The README edit was already pushed remotely as `c1a98cd` while this handoff was being prepared. This handoff and the latest hardware note are included in the follow-up commit; inspect `git log` for its hash.
-- At handoff, `NOTES.md` and `README.md` have local modifications; `README.md` includes the user's edits. Preserve both. `CODEX_HANDOFF_2026-11-20.md` is a new local handoff file. Generated kernels, roots, IPSW inputs, and firmware are local/ignored and are not guaranteed to exist after a fresh clone.
-- OpenAI does not provide a full merge/move of account chat histories. An eligible account can export its data from Settings → Data controls → Export data. If the export contains the relevant Codex conversation, upload its JSON to a new chat as reference; it will not restore the original thread or sidebar. Official instructions: https://help.openai.com/en/articles/9106926-transfer-exported-conversations-between-chatgpt-accounts and https://help.openai.com/en/articles/7260999-exporting-your-chatgpt-history-and-data.
+## Resume in a new checkout or Codex chat
 
-## Project and device
+- Work in `istweiter/ios-pipa` on `main`. On the original machine, the checkout is `/home/fx-mod/ios-pipa` in WSL Ubuntu 26.04. Opening that folder in a new chat preserves its local inputs. On a new machine, clone the repo and open this handoff and the [build guide](README.md#build-the-ipados-boot-image).
+- GitHub has one branch, `main`. The old feature commits are already in it. The original checkout may still show `pipa-metal2-host-cache`, whose tip is in `main`, and a separate detached worktree used for local Metal2 builds. Check `git status -sb` and `git worktree list` before changing or cleaning anything.
+- Two local files, `tools/root-files/metal2-rearm-run.txt` and `userland/metal2/metal2/mtl2rearm.c`, are remnants of earlier probes. The daily build uses `pipa-mtl2prepare`. The two rearm files can be left out when moving the project.
+- Copy any needed donor IPSW files, HFS+ root images and locally built Metal2 artifacts before deleting the original checkout or its scratch directories. The sections below identify what can be recovered from GitHub.
 
-- Target: Xiaomi Pad 6, codename Pipa, Snapdragon 870 / SM8250-AC, Adreno 650, CSOT panel, Novatek NT36532 touch.
-- Repo: `/home/fx-mod/ios-pipa`; GitHub fork above. XNU source is not available as a complete local checkout; kernels come from GitHub Actions artifacts.
-- Do not overwrite stock boot/recovery/modem/persist. The intended root boot argument is `rd=ufsroot0`; do not switch it to `rd=md0`. Use temporary `fastboot boot` images while diagnosing.
-- Do not replace installed launchd or alter the root without explicit user direction.
+## Confirmed on the tablet
 
-## Latest iPadOS experiment
+| Area | State |
+| --- | --- |
+| Hardware | Xiaomi Pad 6 (`pipa`, Snapdragon 870 / SM8250-AC, Adreno 650). The tested touchscreen is Novatek NT36532 on the CSOT `m82_42_02_0b` panel. Both panel firmware variants are in Git. Touch and coordinate mapping were tested on CSOT. |
+| Root and interface | The user tested iPadOS 16.7.16 (`20H392`) from the iPad Pro 12.9-inch 1st-generation Wi-Fi donor (`iPad6,7` / `J98aAP`). With the matching Apple device-tree identity, a native 1800×2880 portrait canvas and 2× scale, the tablet SpringBoard appeared and Settings opened correctly. The old phone-style UI and Settings failure belong to earlier builds. The donor's `SystemVersion.plist` can still label the product `iPhone OS`. |
+| Wi-Fi, Bluetooth and audio | Wi-Fi and browser connectivity worked. Bluetooth and speaker audio remain experimental. |
+| Sileo | The user saw the icon after the separate install and LaunchServices work, and later confirmed the package lists refreshed. The daily profile prepares links for an existing install. End-to-end IPA installation remains unverified. |
+| Metal2 | Adreno bring-up and a standalone render/readback probe passed. Later diagnostic builds also exercised Metal in the compositor. The user observed low frame rates and graphical corruption. The specific image published under `ready-to-run/` still awaits a tablet test. |
 
-- Built an alternate 16 GiB HFS+ root from the iPad Pro 12.9-inch 1st-generation Wi-Fi IPSW (`iPad6,7`, iPadOS 16.7.16, build `20H392`). Raw image: `/home/fx-mod/ios-pipa/research/ipados-root/ipados16-root.img`; sparse copy: `C:\Temp\ipados16-root.simg`.
-- The user previously reported a Windows `fastboot flash userdata ipados16-root.img` attempt failed with `std::bad_alloc`. It is unknown whether the later sparse image was successfully written. First establish which root is currently on `userdata`; do not assume the alternate root is installed.
-- The first shim paired that root with iPhone X identity (`D22AP` / `iPhone10,3`, `/product` `iPhone X` / `phone`). A temporary corrected shim was then built using the genuine iPad device tree identity (`J98aAP` / `iPad6,7`, `/product` `iPad Pro` / `pad`). It preserves the existing kernel, Pipa nodes, diagnostics, Sileo entries, and `rd=ufsroot0`.
-- Corrected temporary image: `C:\Temp\shim-boot-pipa-ipados-identity-20261120.img`; SHA-256 `e6aafd41163d2d5acf870f45d9960f3e005a09fc203edd450bab2be4260d1c02`.
-- Latest hardware report from the user: the UI did not visibly change; Wi-Fi appeared. Settings still does not open. The exact shim and root used in that attempt have not been independently verified. The ADT identity mismatch was real, but do not claim the iPad UI fix is complete.
-- `Preferences.app` exists in the alternate root. The reason it fails to open is not known; no fresh Settings crash report has been examined. Next, verify which boot image and root were actually used, inspect a fresh boot log for model/product identity and root selection, then diagnose the Settings crash separately.
-- `ProductName` in this iPadOS build's `SystemVersion.plist` may read `iPhone OS`; the IPSW/build identity is the better evidence for the root source.
+## Boot the published image
 
-## Other known state
+The current [ready-to-run daily Metal2 shim](ready-to-run/) was packed from source revision `982aa62` and published in `fa9a2b8`. The image is for the tested CSOT tablet with an unlocked bootloader and a matching iPadOS root already installed in UFS `userdata`.
 
-- Touch coordinate mapping was confirmed working by the user on the prior root/boot chain.
-- Wi-Fi was reported working before; it has now appeared in the latest iPadOS attempt as well. Bluetooth/audio and Metal/CoreAnimation remain separate bring-up issues; Metal kernel checks and a standalone render/readback probe passed earlier, but the system compositor was not proven to use Metal.
-- Sileo appeared once after the install sequence, but package/source details are separate from the current iPadOS UI issue.
+- From a clone, run `fastboot boot ready-to-run/shim-boot.img` with the tablet in fastboot mode.
+- On the original Windows machine, the verified copy is `C:\Temp\pipa-ready-to-run\shim-boot.img`. Run `fastboot.exe boot "C:\Temp\pipa-ready-to-run\shim-boot.img"` from Windows.
+- SHA-256 is `c3e054a74b919bd6b397d1ae925c2bd7951603eb42fb4e05a430d9081e726942`. The GitHub download and the Windows copy matched. Unpacking confirmed Android boot header v2 and the intended payload and DTB byte-for-byte. The optional x86 host console preview can fail on ARM inline assembly after packaging.
+- The shim uses `rd=ufsroot0`. Temporary `fastboot boot` leaves the boot partition in place. The running port can write to the installed root, including applying files from the ADT. Replacing `userdata` or changing installed launchd needs explicit user direction.
 
-## First actions for the next Codex
+## Rebuild or move to another machine
 
-1. Read this file and `NOTES.md`, then inspect `git status` before editing. Preserve the user's `README.md` edits.
-2. Ask/verify whether `C:\Temp\ipados16-root.simg` was successfully flashed to `userdata`; if uncertain, use a safe read-only check rather than writing partitions.
-3. Have the user boot the corrected shim only with `fastboot boot "C:\Temp\shim-boot-pipa-ipados-identity-20261120.img"` after confirming the intended root is already on userdata. This command boots temporarily; it is not a flash.
-4. If UI remains phone-style, use fresh boot evidence to determine the actual `hw.model`, `hw.machine`, `/product` values, MobileGestalt cache state, and root mounted. If Settings still fails, inspect its crash report before changing files.
+| Source | Files or steps |
+| --- | --- |
+| Git clone | Source and XNU patch series, `research/pipa-{fw,gpu,wifi,bt}/` (21 firmware files), `dtb/boot_unpacked/dtb`, compressed stock `vendor_boot` and the ready-to-run shim. The prepared Android DTB goes into the shim. The per-build Wi-Fi MAC is generated locally by `tools/mkadt.py`. |
+| iPadOS inputs | Supply the `iPad6,7` 16.7.16 (`20H392`) IPSW. Extract and unwrap `DeviceTree.j98aap.im4p` for the Apple ADT. The OS, SystemOS and AppOS DMGs are needed when building a new HFS+ root. The matching installed root can be reused. |
+| XNU | [Run 44878896394](https://github.com/istweiter/ios-pipa/actions/runs/44878896394) built `xnu-kernel` at `02f4a13`. The kernel inputs still match the patch series used for the published shim. Extract to `xnu/out/`. The Actions workflow uses `macos-15-intel`, `macos_version=13.5`, `DEVELOPMENT` and `SWEET`. |
+| Userland | [Run 44696206249](https://github.com/istweiter/ios-pipa/actions/runs/44696206249) provides `sweet-userland/lib/libsweet-fix.dylib`. Extract the `sweet-userland` artifact to `sweet-userland/`. |
+| Metal2 | Use the `metal2` workflow. The `sweet-metal2` artifact needs the signed `SweetMetal2.bundle` with Turnip and `bin/pipa-mtl2prepare`. [The last successful run checked](https://github.com/istweiter/ios-pipa/actions/runs/44876443969) predates the helper. Build from `5599d80` or later, or copy the working local build. The published shim used the local Metal2 build. |
+
+The original checkout has a 16 GiB raw HFS+ image at `research/ipados-root/ipados16-root.img`. Create a sparse image as shown in the [root preparation instructions](README.md#2-prepare-the-ipsw-files-and-the-hfs-root) if installing onto new hardware. Flashing the full raw image from Windows previously hit `std::bad_alloc`. The regular iteration workflow is to boot a new shim while reusing the matching root.
+
+The working local Metal2 is staged at `/var/tmp/pipa-metal-build.UlZBVO/readme-build.ra9ct8/stage/sweet-metal2` on the original machine. Copy the actual files behind any symlinks if moving it elsewhere. The same scratch tree contains the local toolchain and the detached source worktree. There is a separate [component build guide](userland/metal2/README.md#pipa-daily-boot).
+
+The repository keeps the stock Android image as a compressed backup. Restore the original filename from a clone with the following command.
+
+```bash
+gzip -dc dtb/pipa-vendor_boot.img.gz > boot.img
+```
+
+## Current graphics work
+
+The daily profile is [metal2-daily.txt](tools/root-files/metal2-daily.txt), introduced in `5599d80`. It enables `sweetmtl=2`, uses the signed SweetMetal2 frontend with metal2vulkan and Turnip, and loads the cache/Sileo helper. It uses `pipaflip=1`, `pipasurfsync=2` and `sweetfb_hz=60`, with the GPU clock request at level 2 (400 MHz). The boot arguments and file list are reproduced in the [build guide](README.md#build-the-ipados-boot-image).
+
+- On earlier Metal builds, the user saw colored text and navigation bars, black static wallpaper, lines on some backgrounds, and occasional stalls while unlocking or leaving an app. With Metal off, the user could unlock and navigate normally. Some later Metal builds restored swipe behavior. These are reports about earlier builds.
+- The padded-read shadow texture change (`e8767ea`) improved dynamic wallpaper corruption in testing. Static wallpaper and the Weather rendering issue remained. A local donor-root inspection found offloaded static wallpaper assets. Treat missing image files and compositor corruption as separate possibilities.
+- A diagnostic run recorded periods around 18–20 submitted frames/s and 12–18 displayed frames/s at roughly 60 VSYNCs/s. The reported rate varied with the UI workload. The 60 Hz option sets presentation cadence. It gives no measured frame rate for the published image.
+- Kernel patches [0182](xnu/patches/0182-pipa-meter-and-guard-metal-surface-writes.patch) and [0183](xnu/patches/0183-pipa-wake-present-on-surface-completion.patch) coordinate compositor surface writes with framebuffer copies and wake presentation on completion. The runtime changes live in [userland/metal2](userland/metal2/). Compare [Fuxi-iOS](https://github.com/scyx2611/fuxi-ios) for the Metal2 integration and [Jesvi-iOS](https://github.com/jesvi-eulah/Jesvi-iOS) for surface handling. Both references use different GPU hardware.
+
+## Continue testing
+
+1. Record the exact shim filename or hash and the user-visible result. For the published shim, the outstanding hardware check is a normal boot, unlock, Home, Settings, static and dynamic wallpaper, and Weather navigation on the existing root.
+2. Keep the daily profile free of automatic probes and persistent console logging. If a separate diagnostic boot is useful, enable `sweetlog=1` for that image. After the test, boot into recovery and use recovery ADB with [pipa-log-pull.sh](tools/pipa-log-pull.sh). To decode a ring already pulled with Windows ADB, run `python3 tools/pipa-log.py pipa-metal-diag.bin pipa-metal-diag.txt`.
+3. Compare artifacts using the same installed root and identify the failing render operation before changing display cadence or GPU settings. The user performs the device tests and reports when their Actions builds finish.
