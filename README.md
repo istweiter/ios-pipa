@@ -20,6 +20,8 @@ This port runs Apple's open-source XNU on the tablet and boots an adapted iOS 16
 | Bluetooth and speaker audio | Experimental code and optional overlays exist. Pairing, A2DP and speaker output are unverified on this setup. |
 | Buttons, battery and sleep | Power and volume buttons work. Battery readings and deep suspend remain incomplete. |
 
+The [ready-to-run shim](ready-to-run/) can be used with an already installed matching iPadOS root.
+
 ## Build the iPadOS boot image
 
 Run the build blocks from the repository root in the same Bash session on Linux or WSL. On Windows, run the device-facing `adb` and `fastboot` commands in PowerShell if the device is attached to Windows. The host build needs Python 3, the AArch64 GNU compiler and binutils (`aarch64-linux-gnu-*`), GNU awk, `mkbootimg`, `unzip` and `lzfse`. Use an unlocked Xiaomi Pad 6 for boot testing.
