@@ -22,7 +22,15 @@ This port runs Apple's open-source XNU on the tablet and boots an adapted iOS 16
 
 ## Build the iPadOS boot image
 
-Run the build blocks from the repository root in the same Bash session on Linux or WSL. On Windows, run the device-facing `adb` and `fastboot` commands in PowerShell if the device is attached to Windows. The host build needs Python 3, the AArch64 GNU compiler and binutils (`aarch64-linux-gnu-*`), GCC, GNU awk and `mkbootimg`. Building the HFS+ root also needs `apfs-fuse`, `mkfs.hfsplus` and `fsck.hfsplus`, `rsync`, loop mounts and HFS+ support in the Linux kernel, and `img2simg`. PC and tablet require matching ARM64 boot artifacts and an unlocked bootloader.
+Run the build blocks from the repository root in the same Bash session on Linux or WSL. On Windows, run the device-facing `adb` and `fastboot` commands in PowerShell if the device is attached to Windows. The host build needs Python 3, the AArch64 GNU compiler and binutils (`aarch64-linux-gnu-*`), GNU awk, `mkbootimg`, `unzip` and `lzfse`. Use an unlocked Xiaomi Pad 6 for boot testing.
+
+| Where | What you need |
+| --- | --- |
+| Included in a Git clone | Source, XNU patches, build scripts, Pipa touch, Adreno, Wi-Fi and Bluetooth firmware, the prepared Android DTB and the compressed stock `vendor_boot` image. |
+| GitHub Actions downloads or equivalent local builds | `xnu-kernel`, `sweet-metal2` and `sweet-userland`. Use the extraction paths in step 1. |
+| Supplied separately | The `iPad6,7` iPadOS 16.7.16 (`20H392`) restore IPSW. The ADT build uses its Apple DeviceTree. A new installation also uses its three DMGs to build the HFS+ root. An already installed matching root can be reused. |
+
+Building a new HFS+ root also requires `apfs-fuse`, `mkfs.hfsplus`, `fsck.hfsplus`, `rsync`, `img2simg`, and Linux support for FUSE, loop mounts and HFS+.
 
 ### 1. Build or download the XNU and userland artifacts
 
@@ -36,7 +44,7 @@ Use GitHub Actions for XNU and the iOS binaries. The [XNU workflow](.github/work
 | [bt](.github/workflows/bt.yml), [audio](.github/workflows/audio.yml) | `sweet-bt`, `sweet-audio` | Optional Bluetooth and audio components |
 | [metal](.github/workflows/metal.yml) | `sweet-metal` | Separate experimental Hakios-Metal probe and library |
 
-To build on your fork, run the workflows in Actions or dispatch them with `gh`. Replace `REPO` if using another fork. Download successful runs from a compatible revision, with XNU including the IOSurface synchronization patches (0182 and 0183). An older `sweet-metal2` artifact may lack the daily setup helper.
+To build on your fork, run the workflows in Actions or dispatch them with an authenticated `gh` CLI. Replace `REPO` if using another fork. Download successful runs from a compatible revision. XNU must include the IOSurface synchronization patches (0182 and 0183). For `sweet-metal2`, use a run that includes commit `5599d80` or an equivalent workflow change that builds and uploads `bin/pipa-mtl2prepare`. Check the extracted files below before building the shim.
 
 ```bash
 REPO=istweiter/ios-pipa
@@ -49,6 +57,7 @@ gh workflow run userland.yml --repo "$REPO" --ref main
 Once the runs succeed, extract their artifacts in these directories from the repository root:
 
 ```bash
+REPO=${REPO:-istweiter/ios-pipa}
 read -r -p 'Successful xnu run ID: ' XNU_RUN_ID
 read -r -p 'Successful metal2 run ID: ' METAL2_RUN_ID
 read -r -p 'Successful userland run ID: ' USERLAND_RUN_ID
@@ -58,6 +67,10 @@ gh run download "$METAL2_RUN_ID" --repo "$REPO" --name sweet-metal2 --dir sweet-
 gh run download "$USERLAND_RUN_ID" --repo "$REPO" --name sweet-userland --dir sweet-userland
 
 test -s xnu/out/kernel.development.sweet
+test -s sweet-metal2/SweetMetal2.bundle/HotMetal2
+test -s sweet-metal2/SweetMetal2.bundle/Info.plist
+test -s sweet-metal2/SweetMetal2.bundle/_CodeSignature/CodeResources
+test -s sweet-metal2/SweetMetal2.bundle/libvulkan_freedreno.dylib
 test -s sweet-metal2/bin/pipa-mtl2prepare
 test -s sweet-userland/lib/libsweet-fix.dylib
 ```
@@ -66,16 +79,13 @@ For the macOS build scripts and dependencies, see [Metal2 build documentation](u
 
 ### 2. Prepare the IPSW files and the HFS+ root
 
-For the iPadOS profile, use the `iPad6,7` restore IPSW for `16.7.16 (20H392)`. If a matching HFS+ root is already installed, skip the root creation and flash commands. The ADT build still needs the iPad identity from the same IPSW.
+For the iPadOS profile, use the `iPad6,7` restore IPSW for `16.7.16 (20H392)`. If a matching HFS+ root is already installed, extract just `Firmware/all_flash/DeviceTree.j98aap.im4p`, run the unwrap command, then go to step 3. For a new root, extract the DMGs as well.
 
 ```bash
 read -r -p 'Path to the iPad6,7 20H392 IPSW: ' IPAD_IPSW
 IPSW_DIR=research/ipados-ipsw/iPad6_7-20H392
 mkdir -p "$IPSW_DIR"
-unzip -n "$IPAD_IPSW" \
-  BuildManifest.plist Firmware/all_flash/DeviceTree.j98aap.im4p \
-  087-86706-044.dmg 087-86561-047.dmg 087-86715-047.dmg \
-  -d "$IPSW_DIR"
+unzip -n "$IPAD_IPSW" Firmware/all_flash/DeviceTree.j98aap.im4p -d "$IPSW_DIR"
 
 # Requires the lzfse command on PATH for the compressed IM4P payload.
 python3 tools/adt.py unwrap \
@@ -83,9 +93,13 @@ python3 tools/adt.py unwrap \
   "$IPSW_DIR/j98aap.adt"
 ```
 
-The three DMGs above are `OS`, `Cryptex1,SystemOS` and `Cryptex1,AppOS` respectively in this build's `BuildManifest.plist`. Use those roles rather than reusing these filenames for another IPSW.
+For a new HFS+ root, extract the three DMGs and build the image. The DMGs below are `OS`, `Cryptex1,SystemOS` and `Cryptex1,AppOS` in this build's `BuildManifest.plist`. For another IPSW, find the filenames by those roles.
 
 ```bash
+unzip -n "$IPAD_IPSW" \
+  BuildManifest.plist 087-86706-044.dmg 087-86561-047.dmg 087-86715-047.dmg \
+  -d "$IPSW_DIR"
+
 ROOT_IMG=research/ipados-root/ipados16-root.img
 ROOT_SIMG=research/ipados-root/ipados16-root.simg
 mkdir -p "$(dirname "$ROOT_IMG")"
@@ -116,7 +130,14 @@ The older `tools/build-ios-root.sh` automates an **iPhone X** donor root and can
 
 ### 3. Use the Pipa firmware and generate the ADT
 
-A clone includes the Pipa firmware and the [prepared Android DTB](dtb/boot_unpacked/dtb) consumed by the shim. The [stock vendor boot archive](dtb/pipa-vendor_boot.img.gz) is a byte-for-byte backup of the Android `vendor_boot` v3 image named `boot.img` in the original local checkout. To recover the raw image, run `gzip -dc dtb/pipa-vendor_boot.img.gz > vendor_boot.img`. The shim build below uses the prepared DTB directly.
+The shim uses the [prepared Android DTB](dtb/boot_unpacked/dtb) directly. The [stock vendor boot archive](dtb/pipa-vendor_boot.img.gz) is a separate backup of the Android `vendor_boot` v3 image. The optional commands below restore the raw image as `boot.img` and verify its SHA-256.
+
+```bash
+gzip -dc dtb/pipa-vendor_boot.img.gz > boot.img
+printf '%s  %s\n' 68e9d9f2d41ce5bce07fa78109d963f9cf1cbb0d4e89556c6a1916c241a4def5 boot.img | sha256sum -c -
+```
+
+Keep the raw image as a backup and use the prepared DTB for the build.
 
 | Firmware directory | Files used by the build |
 | --- | --- |
@@ -177,8 +198,11 @@ python3 tools/mkpayload.py xnu/out/kernel.development.sweet \
 bash shim/build.sh "$(realpath shim/out/payload.bin)"
 python3 tools/unpack_bootv2.py shim/out/shim-boot.img shim/out/verified
 cmp shim/out/payload.bin shim/out/verified/ramdisk
+cmp dtb/boot_unpacked/dtb shim/out/verified/dtb
 fastboot boot shim/out/shim-boot.img
 ```
+
+The optional host console preview at the end of `shim/build.sh` can report ARM inline assembly errors with x86 GCC. The boot image is generated before that preview. The unpack and `cmp` commands above verify the packaged payload and DTB.
 
 On Windows, copy the generated `shim-boot.img` to a Windows path and run `fastboot.exe boot` with that path. Booting the shim is separate from the one-time root installation.
 
