@@ -1,4 +1,5 @@
-# device dumps: persist/modemst/fsg hold IMEI + calibration; live DT holds the serial
+# Keep device dumps, Wi-Fi address files, and new local firmware extracts out of Git.
+# The tracked Pipa firmware and prepared DTB are explicitly selected build inputs.
 backup/
 dtb/
 recovery/

@@ -114,11 +114,11 @@ fastboot -S 512M flash userdata research/ipados-root/ipados16-root.simg
 
 The older `tools/build-ios-root.sh` automates an **iPhone X** donor root and can flash after confirmation. It is separate from the iPadOS flow above.
 
-### 3. Prepare Pipa firmware and generate the ADT
+### 3. Use the Pipa firmware and generate the ADT
 
-These are local inputs from your own Pipa Android firmware. The firmware and stock Android boot image are not in Git. Use `tools/unpack_bootv2.py` on a matching stock boot image with an embedded DTB. The shim expects the Android DTB at `dtb/boot_unpacked/dtb`. This is separate from the Apple ADT generated below.
+A clone includes the Pipa firmware and the [prepared Android DTB](dtb/boot_unpacked/dtb) consumed by the shim. The [stock vendor boot archive](dtb/pipa-vendor_boot.img.gz) is a byte-for-byte backup of the Android `vendor_boot` v3 image named `boot.img` in the original local checkout. To recover the raw image, run `gzip -dc dtb/pipa-vendor_boot.img.gz > vendor_boot.img`. The shim build below uses the prepared DTB directly.
 
-| Local input | Required files or source |
+| Firmware directory | Files used by the build |
 | --- | --- |
 | `research/pipa-fw/` | `novatek_nt36532_m82_fw_csot.bin` and `novatek_nt36532_m82_fw_tm.bin`. `shim/fw_blobs.S` assembles both, even when the ADT carries only the firmware for one panel. |
 | `research/pipa-gpu/` | `a650_gmu.bin`, `a650_sqe.fw`, `a650_zap.mdt` and `a650_zap.b02`. `tools/pull-gpu-fw.sh` can pull these in recovery. Its output directory is still `research/apollo-gpu/`. |
@@ -126,14 +126,13 @@ These are local inputs from your own Pipa Android firmware. The firmware and sto
 | `research/pipa-bt/` | Optional `htbtfw20.tlv` and `htnv20.bin`. `pull-bt-fw.sh` extracts to `research/apollo-bt/` by default. |
 
 ```bash
-read -r -p 'Path to the matching Pipa stock boot image: ' PIPA_STOCK_BOOT
-python3 tools/unpack_bootv2.py "$PIPA_STOCK_BOOT" dtb/boot_unpacked
 test -s dtb/boot_unpacked/dtb
 
 mkdir -p shim/out
 panel_fw=research/pipa-fw/novatek_nt36532_m82_fw_csot.bin
+ENABLE_BT=0 # Set to 1 to try experimental Bluetooth.
 bt_fw=()
-if [[ -s research/pipa-bt/htbtfw20.tlv && -s research/pipa-bt/htnv20.bin ]]; then
+if [[ "$ENABLE_BT" == 1 ]]; then
   bt_fw=(--bt-fw research/pipa-bt)
 fi
 
@@ -216,7 +215,9 @@ For a troubleshooting build, set `sweetlog=1` instead of `sweetlog=0`. With the 
 | [`userland/metal2/`](userland/metal2) | SweetMetal2 frontend, Rust bridge, Turnip integration and probes. |
 | [`userland/`](userland) | Legacy GLES CoreAnimation bridge, independent Hakios-Metal experiment, runtime fixes, and optional audio and Bluetooth components. |
 | [`docs/`](docs), [`NOTES.md`](NOTES.md) and [`site/`](site) | Testing documentation, historical bring-up notes and the project site. The QEMU notes cover the inherited Sweet harness. |
-| `research/`, `dtb/`, `shim/out/` and `xnu/out/` | Local inputs and build outputs, ignored by Git. |
+| [`research/pipa-fw/`](research/pipa-fw), [`research/pipa-gpu/`](research/pipa-gpu), [`research/pipa-wifi/`](research/pipa-wifi) and [`research/pipa-bt/`](research/pipa-bt) | Pipa Android firmware used for the touchscreen, GPU, Wi-Fi and experimental Bluetooth. |
+| [`dtb/`](dtb) | Prepared Android DTB for the shim and compressed stock `vendor_boot` image. |
+| `research/ipados-ipsw/`, `research/ipados-root/`, `shim/out/` and `xnu/out/` | Local donor files and generated build outputs, ignored by Git. |
 
 ## Community and credits
 
@@ -224,4 +225,4 @@ This project builds on Apple's published XNU sources, [ios-apollo](https://githu
 
 ## License
 
-See the repository's [MIT license](LICENSE). Apple XNU and imported components retain their upstream licenses. The repository does not distribute Apple IPSWs, iOS/iPadOS root images or proprietary device firmware.
+See the repository's [MIT license](LICENSE). Apple XNU, imported components and the bundled Pipa firmware retain their respective upstream terms. Apple IPSWs and iOS/iPadOS root images must be supplied locally.
